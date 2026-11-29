@@ -1,0 +1,42 @@
+name: Bug report
+description: Something in Yamori doesn't work as it should.
+labels: [bug]
+body:
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+      description: What you did, what you expected, and what you saw instead.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Yamori version
+      description: Settings → Updates shows it.
+      placeholder: "1.0.0"
+    validations:
+      required: true
+  - type: dropdown
+    id: how
+    attributes:
+      label: How you run it
+      options:
+        - AppImage
+        - ./run-sandboxed.sh
+        - ./run.sh
+    validations:
+      required: true
+  - type: input
+    id: system
+    attributes:
+      label: Linux distribution and desktop
+      placeholder: "Arch, KDE Plasma 6, Wayland"
+  - type: textarea
+    id: log
+    attributes:
+      label: Log
+      description: >-
+        The end of yamori-data/data/logs/yamori.log (or data/logs/yamori.log in a source
+        folder). Check it first: remove anything you don't want to share.
+      render: text

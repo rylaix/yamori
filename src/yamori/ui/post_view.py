@@ -1,0 +1,476 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+"""Full rendering of an archived post: profile header, text, media grid, quote, stats."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from dataclasses import dataclass
+from html import escape
+from pathlib import Path
+from typing import Final
+
+from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtGui import (
+    QColor,
+    QFont,
+    QLinearGradient,
+    QPainter,
+    QPainterPath,
+    QPaintEvent,
+    QPixmap,
+)
+from PySide6.QtWidgets import (
+    QAbstractButton,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QLabel,
+    QPushButton,
+    QSizePolicy,
+    QToolTip,
+    QVBoxLayout,
+    QWidget,
+)
+
+from yamori.domain.models import ArchivedPost, MediaItem, MediaKind, Post, TextLink
+from yamori.storage.media_store import MediaStore
+from yamori.ui import icons
+from yamori.ui.formatting import compact_number, duration, long_date, short_date
+from yamori.ui.images import ImageCache, stepped
+from yamori.ui.safe_text import render_post_text
+from yamori.ui.theme import TOKENS
+from yamori.ui.widgets import AvatarButton, PlainLabel, expanding
+
+_GRID_GAP: Final = 4
+_SINGLE_MAX_HEIGHT: Final = 520
+
+
+_VIDEO_SUFFIXES: Final = frozenset({".mp4", ".mov", ".webm"})
+
+
+@dataclass(frozen=True, slots=True)
+class ViewerItem:
+    kind: MediaKind
+    path: Path
+    poster: Path | None
+    alt_text: str | None
+
+    @property
+    def is_video_file(self) -> bool:
+        """GIFs are normally animated WebP; older archives (or no ffmpeg) keep the MP4."""
+        return self.path.suffix.lower() in _VIDEO_SUFFIXES
+
+
+class SafeTextLabel(QLabel):
+    """Rich text built exclusively by `render_post_text`; links resolve via a side table."""
+
+    link_requested = Signal(str)
+
+    def __init__(self, text: str, links: Sequence[TextLink], role: str = "body") -> None:
+        super().__init__()
+        self._rich = render_post_text(text, links, TOKENS.accent)
+        self.setTextFormat(Qt.TextFormat.RichText)
+        self.setText(self._rich.html)
+        self.setProperty("role", role)
+        self.setWordWrap(True)
+        self.setOpenExternalLinks(False)
+        self.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum)
+        self.linkActivated.connect(self._activate)
+        self.linkHovered.connect(self._hover)
+
+    def _activate(self, href: str) -> None:
+        if (target := self._rich.target(href)) is not None:
+            self.link_requested.emit(target)
+
+    def _hover(self, href: str) -> None:
+        target = self._rich.target(href) if href else None
+        if target:
+            # Show the real destination; escaped and wrapped so it can only be plain text.
+            QToolTip.showText(self.cursor().pos(), f"<span>{escape(target)}</span>", self)
+        else:
+            QToolTip.hideText()
+
+
+class MediaTile(QAbstractButton):
+    def __init__(
+        self, item: MediaItem, image: Path | None, images: ImageCache, *, single: bool
+    ) -> None:
+        super().__init__()
+        self._item = item
+        self._image = image
+        self._images = images
+        self._single = single
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        policy = QSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        policy.setHeightForWidth(single)
+        self.setSizePolicy(policy)
+        self.setMinimumHeight(120)
+        if item.alt_text:
+            self.setToolTip(f"<p style='white-space:pre-wrap'>{escape(item.alt_text)}</p>")
+
+    def hasHeightForWidth(self) -> bool:
+        return self._single
+
+    def heightForWidth(self, width: int) -> int:
+        w, h = self._item.width or 16, self._item.height or 9
+        return max(160, min(_SINGLE_MAX_HEIGHT, round(width * h / max(w, 1))))
+
+    def sizeHint(self) -> QSize:
+        return QSize(400, self.heightForWidth(400) if self._single else 200)
+
+    def paintEvent(self, _: QPaintEvent) -> None:
+        painter = QPainter(self)
+        painter.setRenderHints(
+            QPainter.RenderHint.Antialiasing | QPainter.RenderHint.SmoothPixmapTransform
+        )
+        rect = QRectF(self.rect())
+        clip = QPainterPath()
+        clip.addRoundedRect(rect, 12, 12)
+        painter.setClipPath(clip)
+        painter.fillRect(rect, QColor("#000000"))
+        pixmap = (
+            self._images.cover(self._image, stepped(self.size()), self.devicePixelRatioF())
+            if self._image is not None
+            else None
+        )
+        if pixmap is not None:
+            painter.drawPixmap(_centered(pixmap, rect), pixmap, QRectF(pixmap.rect()))
+        else:
+            glyph = icons.pixmap("film" if self._item.kind.is_motion else "image", TOKENS.faint, 32)
+            painter.drawPixmap(self.width() // 2 - 16, self.height() // 2 - 16, glyph)
+
+        if self.underMouse():
+            painter.fillRect(rect, QColor(255, 255, 255, 18))
+        if self._item.kind.is_motion:
+            self._paint_motion_overlay(painter)
+
+    def _paint_motion_overlay(self, painter: QPainter) -> None:
+        center = self.rect().center()
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(0, 0, 0, 150))
+        painter.drawEllipse(center, 26, 26)
+        painter.drawPixmap(center.x() - 11, center.y() - 12, icons.pixmap("play", "#ffffff", 24))
+        label = "GIF" if self._item.kind is MediaKind.GIF else duration(self._item.duration_ms)
+        if label:
+            font = QFont()
+            font.setPointSizeF(9)
+            font.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(font)
+            badge = QRectF(
+                10, self.height() - 30, painter.fontMetrics().horizontalAdvance(label) + 14, 20
+            )
+            path = QPainterPath()
+            path.addRoundedRect(badge, 6, 6)
+            painter.fillPath(path, QColor(0, 0, 0, 180))
+            painter.setPen(QColor("#ffffff"))
+            painter.drawText(badge, Qt.AlignmentFlag.AlignCenter, label)
+
+
+class MediaGrid(QWidget):
+    activated = Signal(int)
+
+    def __init__(self, tiles: list[MediaTile]) -> None:
+        super().__init__()
+        grid = QGridLayout(self)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.setSpacing(_GRID_GAP)
+        count = len(tiles)
+        # Layouts for 1-4 items; more than four (rare) continue in rows of two.
+        positions: list[tuple[int, int, int, int]]
+        if count == 1:
+            positions = [(0, 0, 1, 2)]
+        elif count == 3:
+            positions = [(0, 0, 2, 1), (0, 1, 1, 1), (1, 1, 1, 1)]
+        else:
+            positions = [(i // 2, i % 2, 1, 1) for i in range(count)]
+        for index, (tile, (row, column, rows, columns)) in enumerate(
+            zip(tiles, positions, strict=True)
+        ):
+            tile.clicked.connect(lambda _=False, i=index: self.activated.emit(i))
+            grid.addWidget(tile, row, column, rows, columns)
+        if count > 1:
+            rows_used = max(r + rs for r, _, rs, _ in positions)
+            self.setFixedHeight(rows_used * 220 + (rows_used - 1) * _GRID_GAP)
+
+
+class StatsRow(QWidget):
+    def __init__(self, post: Post) -> None:
+        super().__init__()
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(22)
+        stats = post.engagement
+        for icon_name, value, tip in (
+            ("reply", stats.replies, "Replies"),
+            ("repost", stats.reposts, "Reposts"),
+            ("heart", stats.likes, "Likes"),
+            ("bookmark", stats.bookmarks, "Bookmarks"),
+            ("eye", stats.views, "Views"),
+        ):
+            if value is None:
+                continue
+            cell = QHBoxLayout()
+            cell.setSpacing(6)
+            glyph = QLabel()
+            glyph.setPixmap(icons.pixmap(icon_name, TOKENS.muted, 16))
+            cell.addWidget(glyph)
+            number = PlainLabel(compact_number(value), "muted")
+            number.setToolTip(f"{value:,} {tip.lower()}")
+            cell.addWidget(number)
+            layout.addLayout(cell)
+        layout.addStretch(1)
+
+
+class ProfileHeader(QFrame):
+    """Banner + avatar + name + bio: the 'profile' part of an archived post."""
+
+    profile_requested = Signal()
+    link_requested = Signal(str)
+
+    def __init__(self, archived: ArchivedPost, store: MediaStore, images: ImageCache) -> None:
+        super().__init__()
+        self.setObjectName("Card")
+        author = archived.post.author
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 16)
+        layout.setSpacing(0)
+
+        avatar = images.avatar(
+            store.file(archived.id, author.avatar_file),
+            author.name,
+            _AVATAR,
+            self.devicePixelRatioF(),
+        )
+        banner = _Banner(store.file(archived.id, author.banner_file), images, avatar)
+        banner.avatar.clicked.connect(self.profile_requested)
+        layout.addWidget(banner)
+
+        details = QVBoxLayout()
+        details.setContentsMargins(18, 10, 18, 0)
+        details.setSpacing(2)
+        name_row = QHBoxLayout()
+        name_row.setSpacing(6)
+        name = button_like_label(author.name, "name")
+        name.clicked.connect(self.profile_requested)
+        name_row.addWidget(name)
+        if author.verified:
+            badge = QLabel()
+            badge.setPixmap(icons.pixmap("verified", TOKENS.accent, 18))
+            badge.setToolTip("Verified")
+            name_row.addWidget(badge)
+        name_row.addStretch(1)
+        details.addLayout(name_row)
+        handle = button_like_label(f"@{author.handle}", "handle")
+        handle.clicked.connect(self.profile_requested)
+        details.addWidget(handle, alignment=Qt.AlignmentFlag.AlignLeft)
+        if author.description:
+            bio = SafeTextLabel(author.description, (), role="")
+            bio.setContentsMargins(0, 8, 0, 0)
+            bio.link_requested.connect(self.link_requested)
+            details.addWidget(bio)
+        layout.addLayout(details)
+
+
+_AVATAR: Final = 76
+_BANNER_HEIGHT: Final = 150
+
+
+class _Banner(QWidget):
+    """Profile banner with the avatar overlapping its lower edge."""
+
+    def __init__(self, path: Path | None, images: ImageCache, avatar: QPixmap) -> None:
+        super().__init__()
+        self._path = path
+        self._images = images
+        self._image_height = _BANNER_HEIGHT if path else 72
+        self.setFixedHeight(self._image_height + _AVATAR // 2)
+        self.avatar = AvatarButton(_AVATAR, ring=TOKENS.surface, parent=self)
+        self.avatar.set_pixmap(avatar)
+        self.avatar.setToolTip("Open profile on x.com")
+        self.avatar.move(18, self._image_height - _AVATAR // 2)
+
+    def paintEvent(self, _: QPaintEvent) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        area = QRectF(0, 0, self.width(), self._image_height)
+        clip = QPainterPath()
+        clip.addRoundedRect(area.adjusted(1, 1, -1, 16), 15, 15)
+        clip = clip.intersected(_rect_path(area))
+        painter.setClipPath(clip)
+        size = stepped(QSize(self.width(), self._image_height))
+        pixmap = (
+            self._images.cover(self._path, size, self.devicePixelRatioF()) if self._path else None
+        )
+        if pixmap is not None:
+            painter.drawPixmap(_centered(pixmap, area), pixmap, QRectF(pixmap.rect()))
+        else:
+            gradient = QLinearGradient(area.topLeft(), area.bottomRight())
+            gradient.setColorAt(0, QColor(TOKENS.accent_soft))
+            gradient.setColorAt(1, QColor(TOKENS.raised))
+            painter.fillRect(area, gradient)
+
+
+def _centered(pixmap: QPixmap, area: QRectF) -> QRectF:
+    """Where a slightly larger, size-stepped cover pixmap lands so it stays centered on `area`."""
+    ratio = pixmap.devicePixelRatio() or 1.0
+    width, height = pixmap.width() / ratio, pixmap.height() / ratio
+    return QRectF(area.center().x() - width / 2, area.center().y() - height / 2, width, height)
+
+
+def _rect_path(rect: QRectF) -> QPainterPath:
+    path = QPainterPath()
+    path.addRect(rect)
+    return path
+
+
+def button_like_label(text: str, variant: str) -> QPushButton:
+    """Flat, link-styled button. QPushButton text is always plain, so it's safe for names."""
+    widget = QPushButton(text)
+    widget.setProperty("variant", variant)
+    widget.setCursor(Qt.CursorShape.PointingHandCursor)
+    widget.setFlat(True)
+    return widget
+
+
+class PostCard(QFrame):
+    """A post body. Nested (quoted) posts reuse this class in compact mode."""
+
+    link_requested = Signal(str)
+    media_requested = Signal(object, int)  # (Post, index)
+
+    def __init__(
+        self,
+        post: Post,
+        folder_id: str,
+        store: MediaStore,
+        images: ImageCache,
+        *,
+        nested: bool = False,
+    ) -> None:
+        super().__init__()
+        self.setObjectName("QuoteCard" if nested else "Card")
+        layout = QVBoxLayout(self)
+        margin = 14 if nested else 18
+        layout.setContentsMargins(margin, margin, margin, margin)
+        layout.setSpacing(12)
+
+        if nested:
+            layout.addLayout(self._compact_header(post, folder_id, store, images))
+        if post.reply_to:
+            reply = SafeTextLabel(f"Replying to @{post.reply_to}", (), role="muted")
+            reply.link_requested.connect(self.link_requested)
+            layout.addWidget(reply)
+        if post.text:
+            body = SafeTextLabel(post.text, post.links, role="" if nested else "body")
+            body.link_requested.connect(self.link_requested)
+            layout.addWidget(body)
+
+        if post.media:
+            tiles = [
+                MediaTile(
+                    item,
+                    store.file(folder_id, item.preview_file if item.kind.is_motion else item.file),
+                    images,
+                    single=len(post.media) == 1,
+                )
+                for item in post.media
+            ]
+            grid = MediaGrid(tiles)
+            grid.activated.connect(lambda index: self.media_requested.emit(post, index))
+            layout.addWidget(grid)
+
+        if post.quoted is not None:
+            quoted = PostCard(post.quoted, folder_id, store, images, nested=True)
+            quoted.link_requested.connect(self.link_requested)
+            quoted.media_requested.connect(self.media_requested)
+            layout.addWidget(quoted)
+
+        if not nested:
+            meta = QHBoxLayout()
+            meta.setSpacing(8)
+            meta.addWidget(PlainLabel(long_date(post.created_at), "muted"))
+            if post.sensitive:
+                meta.addWidget(PlainLabel("Sensitive", "chip-warning"))
+            if post.lang and post.lang not in {"und", "zxx", "qme"}:
+                meta.addWidget(PlainLabel(post.lang.upper(), "chip"))
+            meta.addStretch(1)
+            layout.addLayout(meta)
+            layout.addWidget(StatsRow(post))
+
+    def _compact_header(
+        self, post: Post, folder_id: str, store: MediaStore, images: ImageCache
+    ) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(8)
+        avatar = AvatarButton(22)
+        avatar.set_pixmap(
+            images.avatar(
+                store.file(folder_id, post.author.avatar_file),
+                post.author.name,
+                22,
+                self.devicePixelRatioF(),
+            )
+        )
+        avatar.clicked.connect(lambda: self.link_requested.emit(post.author.profile_url))
+        row.addWidget(avatar)
+        name = PlainLabel(post.author.name)
+        name.setStyleSheet("font-weight: 700;")
+        row.addWidget(name)
+        row.addWidget(PlainLabel(f"@{post.author.handle} · {short_date(post.created_at)}", "muted"))
+        row.addStretch(1)
+        return row
+
+
+class PostDetail(QWidget):
+    """Scrollable content of the detail pane."""
+
+    link_requested = Signal(str)
+    media_requested = Signal(object)  # tuple[list[ViewerItem], int]
+
+    def __init__(self, archived: ArchivedPost, store: MediaStore, images: ImageCache) -> None:
+        super().__init__()
+        self._archived = archived
+        self._store = store
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(24, 20, 24, 32)
+        layout.setSpacing(14)
+
+        header = ProfileHeader(archived, store, images)
+        header.profile_requested.connect(
+            lambda: self.link_requested.emit(archived.post.author.profile_url)
+        )
+        header.link_requested.connect(self.link_requested)
+        layout.addWidget(header)
+
+        card = PostCard(archived.post, archived.id, store, images)
+        card.link_requested.connect(self.link_requested)
+        card.media_requested.connect(self._open_media)
+        layout.addWidget(card)
+
+        footer = QHBoxLayout()
+        footer.addWidget(
+            PlainLabel(
+                f"Archived {long_date(archived.archived_at)} via {archived.provider}"
+                f"  ·  ID {archived.id}",
+                "faint",
+            )
+        )
+        footer.addWidget(expanding())
+        layout.addLayout(footer)
+        layout.addStretch(1)
+
+    def _open_media(self, post: Post, index: int) -> None:
+        items = [
+            ViewerItem(
+                kind=item.kind,
+                path=path,
+                poster=self._store.file(self._archived.id, item.preview_file),
+                alt_text=item.alt_text,
+            )
+            for item in post.media
+            if (path := self._store.file(self._archived.id, item.file)) is not None
+        ]
+        if items:
+            self.media_requested.emit((items, min(index, len(items) - 1)))

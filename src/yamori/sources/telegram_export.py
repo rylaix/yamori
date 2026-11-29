@@ -1,0 +1,191 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+"""Read X links out of a Telegram Desktop export of "Saved Messages".
+
+Telegram's local database is encrypted and owned by the Telegram client; reading it would need
+the account's keys. Instead we read the export Telegram Desktop itself produces
+(Settings > Advanced > Export Telegram data, or "Export chat history" in Saved Messages).
+That works with every packaging (native, Flatpak, AppImage, Snap), needs no credentials, and
+never talks to Telegram's servers.
+
+Both export formats are supported: machine-readable JSON (result.json, preferred) and HTML
+(messages*.html). The parser only reads text; nothing in the export is executed or followed.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from html.parser import HTMLParser
+from pathlib import Path
+from typing import Any, Final
+
+from yamori.domain.links import PostLink, extract_post_links
+
+MAX_EXPORT_BYTES: Final = 1 << 30  # 1 GiB, far above any realistic text-only export
+_SAVED_MESSAGES_TYPE: Final = "saved_messages"
+_HTML_PAGE: Final = re.compile(r"^messages(\d*)\.html?$", re.IGNORECASE)
+
+
+class ExportFormatError(ValueError):
+    """The file is not a Telegram export we understand."""
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredLink:
+    link: PostLink
+    message_id: int | None = None
+    sent_at: datetime | None = None
+
+
+def load_saved_messages(path: Path) -> list[DiscoveredLink]:
+    """Extract distinct X post links from a Telegram export file or export folder."""
+    if path.is_dir():
+        result_json = path / "result.json"
+        if result_json.is_file():
+            return _from_json(result_json)
+        pages = _html_pages(path)
+        if not pages:
+            raise ExportFormatError("This folder contains neither result.json nor messages.html.")
+        return _from_html(pages)
+
+    suffix = path.suffix.lower()
+    if suffix == ".json":
+        return _from_json(path)
+    if suffix in {".html", ".htm"}:
+        # Telegram splits long chats into messages.html, messages2.html, ...; picking any one
+        # page imports the whole set, never just a slice of it.
+        siblings = _html_pages(path.parent) if _HTML_PAGE.match(path.name) else []
+        return _from_html(siblings or [path])
+    raise ExportFormatError("Choose result.json (JSON export) or messages.html (HTML export).")
+
+
+# -- JSON --------------------------------------------------------------------------------
+
+
+def _from_json(path: Path) -> list[DiscoveredLink]:
+    try:
+        document = json.loads(_read_bounded(path))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ExportFormatError(f"Not a valid JSON export: {exc}") from exc
+    if not isinstance(document, dict):
+        raise ExportFormatError("Unexpected JSON structure.")
+
+    discovered: dict[str, DiscoveredLink] = {}
+    for chat in _saved_message_chats(document):
+        for message in _as_list(chat.get("messages")):
+            if not isinstance(message, dict) or message.get("type") != "message":
+                continue
+            message_id = message.get("id") if isinstance(message.get("id"), int) else None
+            sent_at = _parse_unixtime(message.get("date_unixtime"))
+            for link in extract_post_links("\n".join(_message_strings(message))):
+                discovered.setdefault(link.post_id, DiscoveredLink(link, message_id, sent_at))
+    return list(discovered.values())
+
+
+def _saved_message_chats(document: Mapping[str, Any]) -> Iterator[Mapping[str, Any]]:
+    # Single-chat export ("Export chat history" inside Saved Messages).
+    if isinstance(document.get("messages"), list):
+        yield document
+        return
+
+    # Full account export: Saved Messages is one entry of chats.list.
+    chats = document.get("chats")
+    entries = _as_list(chats.get("list")) if isinstance(chats, dict) else []
+    saved = [c for c in entries if isinstance(c, dict) and c.get("type") == _SAVED_MESSAGES_TYPE]
+    if not saved:
+        raise ExportFormatError(
+            "No Saved Messages found in this export. Re-export with 'Personal chats' enabled."
+        )
+    yield from saved
+
+
+def _message_strings(message: Mapping[str, Any]) -> Iterator[str]:
+    yield from _fragment_strings(message.get("text_entities"))
+    text = message.get("text")
+    if isinstance(text, str):
+        yield text
+    else:
+        yield from _fragment_strings(text)
+
+
+def _fragment_strings(fragments: object) -> Iterator[str]:
+    for fragment in _as_list(fragments):
+        if isinstance(fragment, str):
+            yield fragment
+        elif isinstance(fragment, dict):
+            for key in ("text", "href"):
+                value = fragment.get(key)
+                if isinstance(value, str):
+                    yield value
+
+
+def _parse_unixtime(value: object) -> datetime | None:
+    if isinstance(value, str) and value.isdigit():
+        return datetime.fromtimestamp(int(value), tz=UTC)
+    return None
+
+
+def _as_list(value: object) -> list[Any]:
+    return value if isinstance(value, list) else []
+
+
+# -- HTML --------------------------------------------------------------------------------
+
+
+class _TextAndHrefCollector(HTMLParser):
+    """Collects text nodes and href attributes. Scripts and styles are ignored outright."""
+
+    _SKIPPED: Final = frozenset({"script", "style"})
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.chunks: list[str] = []
+        self._skip_depth = 0
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag in self._SKIPPED:
+            self._skip_depth += 1
+        elif tag == "a":
+            self.chunks.extend(value for name, value in attrs if name == "href" and value)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIPPED and self._skip_depth:
+            self._skip_depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._skip_depth:
+            self.chunks.append(data)
+
+
+def _html_pages(folder: Path) -> list[Path]:
+    pages = [p for p in folder.iterdir() if p.is_file() and _HTML_PAGE.match(p.name)]
+
+    def page_number(page: Path) -> int:
+        match = _HTML_PAGE.match(page.name)
+        return int(match.group(1) or 1) if match else 0
+
+    return sorted(pages, key=page_number)
+
+
+def _from_html(pages: Iterable[Path]) -> list[DiscoveredLink]:
+    discovered: dict[str, DiscoveredLink] = {}
+    for page in pages:
+        collector = _TextAndHrefCollector()
+        try:
+            collector.feed(_read_bounded(page).decode("utf-8", errors="replace"))
+        except AssertionError as exc:  # HTMLParser signals hopeless markup this way
+            raise ExportFormatError(f"Malformed HTML in {page.name}") from exc
+        for link in extract_post_links("\n".join(collector.chunks)):
+            discovered.setdefault(link.post_id, DiscoveredLink(link))
+    return list(discovered.values())
+
+
+def _read_bounded(path: Path) -> bytes:
+    size = path.stat().st_size
+    if size > MAX_EXPORT_BYTES:
+        raise ExportFormatError(f"{path.name} is {size >> 20} MiB, larger than supported.")
+    return path.read_bytes()

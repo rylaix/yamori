@@ -1,0 +1,21 @@
+Yamori 夜守
+Copyright (C) 2026 Rylaix
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, version 3 of the License only.
+
+This program is distributed in the hope that it will be useful, but WITHOUT
+ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
+FOR A PARTICULAR PURPOSE. See the GNU General Public License for more details.
+A complete copy is in LICENSE.
+
+The GPL covers the source code only. The names Yamori, 夜守, Rylaix and Lunari,
+the orb mark, the Lunari character, and all art in src/yamori/ui/assets/,
+docs/branding/ and docs/screenshots/ are not licensed under the GPL. They are
+Copyright (C) 2026 Rylaix, all rights reserved, under the terms in
+BRAND-LICENSE.md. Those terms are additional terms under sections 7(c) and 7(e)
+of the GPL.
+
+DM Sans and JetBrains Mono (src/yamori/ui/fonts/) are third-party fonts under
+the SIL Open Font License 1.1; their license files are next to them.

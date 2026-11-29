@@ -1,0 +1,81 @@
+{
+  "__typename": "Tweet",
+  "lang": "en",
+  "favorite_count": 10,
+  "conversation_count": 2,
+  "possibly_sensitive": false,
+  "created_at": "2026-01-02T03:04:05.000Z",
+  "id_str": "1700000000000000001",
+  "text": "@friend Look at this &amp; that https://t.co/abc #tag https://t.co/media1",
+  "in_reply_to_screen_name": "friend",
+  "entities": {
+    "urls": [
+      {
+        "url": "https://t.co/abc",
+        "expanded_url": "https://example.com/article",
+        "display_url": "example.com/article"
+      }
+    ],
+    "media": [
+      {
+        "url": "https://t.co/media1"
+      }
+    ]
+  },
+  "user": {
+    "id_str": "111",
+    "name": "Example <b>User</b>",
+    "screen_name": "example_user",
+    "profile_image_url_https": "https://pbs.twimg.com/profile_images/1/a_normal.jpg",
+    "verified": false,
+    "is_blue_verified": true
+  },
+  "mediaDetails": [
+    {
+      "type": "photo",
+      "media_url_https": "https://pbs.twimg.com/media/AAA.jpg",
+      "original_info": {
+        "width": 1200,
+        "height": 800
+      }
+    },
+    {
+      "type": "video",
+      "media_url_https": "https://pbs.twimg.com/ext_tw_video_thumb/1/pu/img/BBB.jpg",
+      "original_info": {
+        "width": 1280,
+        "height": 720
+      },
+      "video_info": {
+        "duration_millis": 12000,
+        "variants": [
+          {
+            "content_type": "application/x-mpegURL",
+            "url": "https://video.twimg.com/x.m3u8"
+          },
+          {
+            "content_type": "video/mp4",
+            "bitrate": 256000,
+            "url": "https://video.twimg.com/low.mp4"
+          },
+          {
+            "content_type": "video/mp4",
+            "bitrate": 2176000,
+            "url": "https://video.twimg.com/high.mp4"
+          }
+        ]
+      }
+    }
+  ],
+  "quoted_tweet": {
+    "id_str": "1600000000000000000",
+    "text": "quoted text",
+    "created_at": "2025-12-01T00:00:00.000Z",
+    "user": {
+      "id_str": "222",
+      "name": "Quoted",
+      "screen_name": "quoted_user",
+      "profile_image_url_https": "https://pbs.twimg.com/profile_images/2/b_normal.png"
+    }
+  }
+}

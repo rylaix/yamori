@@ -1,0 +1,11 @@
+.venv/
+dist/
+.cache/
+.runtime/
+data/
+inbox/*
+!inbox/README.md
+__pycache__/
+*.egg-info/
+.mypy_cache/
+.ruff_cache/

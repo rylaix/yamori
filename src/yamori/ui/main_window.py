@@ -1,0 +1,624 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+"""Main window: navigation shell and the wiring between pages and services."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Iterable
+from functools import partial
+from pathlib import Path
+from typing import Final
+
+from PySide6.QtCore import QEvent, QMimeData, QObject, QSize, Qt, QTimer
+from PySide6.QtGui import (
+    QCloseEvent,
+    QDragEnterEvent,
+    QDropEvent,
+    QGuiApplication,
+    QIcon,
+    QKeySequence,
+    QResizeEvent,
+    QShortcut,
+    QShowEvent,
+)
+from PySide6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QFileDialog,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QPlainTextEdit,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from yamori.config import Settings
+from yamori.domain.links import PostLink, extract_post_links
+from yamori.domain.models import ArchivedPost
+from yamori.services.archiver import ArchiveOutcome, Archiver, needs_animation_upgrade
+from yamori.services.container import AppServices
+from yamori.services.updates import Release, UpdateChecker
+from yamori.sources.telegram_export import DiscoveredLink, ExportFormatError, load_saved_messages
+from yamori.storage.repository import FolderNameError, LinkState
+from yamori.ui import icons, motion
+from yamori.ui.dialogs import PasteLinksDialog
+from yamori.ui.external import ExternalOpener
+from yamori.ui.formatting import file_size
+from yamori.ui.heap import HeapTrimmer
+from yamori.ui.images import ImageCache
+from yamori.ui.media_viewer import MediaViewer
+from yamori.ui.pages.library import LibraryPage
+from yamori.ui.pages.queue import QueuePage
+from yamori.ui.pages.settings import SettingsPage
+from yamori.ui.theme import TOKENS
+from yamori.ui.widgets import StarfieldRail, Toast, ToastKind, UpdateBanner
+from yamori.ui.workers import ArchiveQueue, BackgroundRunner
+
+log = logging.getLogger(__name__)
+
+_EXPORT_SUFFIXES: Final = frozenset({".json", ".html", ".htm"})
+_REFRESH_DEBOUNCE_MS: Final = 120
+_UPDATE_INTERVAL_MS: Final = 24 * 60 * 60 * 1000
+_FIRST_UPDATE_CHECK_MS: Final = 5000
+
+
+def _upgrade_one(archiver: Archiver, archived: ArchivedPost) -> str | None:
+    return archived.id if archiver.upgrade_animations(archived) is not None else None
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, services: AppServices) -> None:
+        super().__init__()
+        self._services = services
+        motion.set_enabled(services.settings.animations)
+        self._images = ImageCache()
+        self._heap = HeapTrimmer(self)
+        self._runner = BackgroundRunner(services.settings.parallel_downloads, self)
+        self._io = BackgroundRunner(1, self)  # imports / disk scans, never blocked by downloads
+        # GIF → WebP conversion is slow (ffmpeg, minutes per file); it must never delay imports.
+        self._convert = BackgroundRunner(1, self)
+        self._queue = ArchiveQueue(services.archiver, self._runner, self)
+        self._opener = ExternalOpener(
+            services.context.host_environment, services.context.sandboxed, self
+        )
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.setInterval(_REFRESH_DEBOUNCE_MS)
+        self._refresh_timer.timeout.connect(self._refresh_queue)
+        self._updates = UpdateChecker(services.http)
+        self._update_timer = QTimer(self)
+        self._update_timer.setInterval(_UPDATE_INTERVAL_MS)
+        self._update_timer.timeout.connect(self._check_updates)
+
+        self.setWindowTitle("Yamori")
+        self.setWindowIcon(QIcon(icons.brand(128)))
+        self.resize(1360, 860)
+        self.setMinimumSize(640, 520)
+        self.setAcceptDrops(True)
+
+        self._library = LibraryPage(services.media_store, self._images)
+        self._queue_page = QueuePage()
+        self._settings_page = SettingsPage(services.settings, services.context)
+        self._toast = Toast(self._build_shell())
+        self._connect()
+        self._install_shortcuts()
+
+        self._library.set_folders(services.repository.folders())
+        self._library.set_entries(services.repository.entries())
+        self._refresh_queue()
+        if services.settings.auto_archive:
+            QTimer.singleShot(400, self._archive_pending)
+        QTimer.singleShot(1200, self._upgrade_legacy_gifs)
+        if services.settings.check_updates:
+            QTimer.singleShot(_FIRST_UPDATE_CHECK_MS, self._check_updates)
+            self._update_timer.start()
+
+    # -- shell -------------------------------------------------------------------------------
+
+    def _build_shell(self) -> QWidget:
+        root = QWidget()
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+
+        rail = StarfieldRail()
+        rail.setObjectName("NavRail")
+        rail.setFixedWidth(84)
+        rail_layout = QVBoxLayout(rail)
+        rail_layout.setContentsMargins(10, 16, 10, 16)
+        rail_layout.setSpacing(6)
+        mark = QLabel()
+        mark.setPixmap(icons.brand(40))
+        mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        mark.setToolTip("Yamori 夜守, a Rylaix tool")
+        rail_layout.addWidget(mark)
+        rail_layout.addSpacing(18)
+
+        self._pages = motion.AnimatedStack(Qt.Orientation.Vertical, 36)
+        self._nav_indicator = motion.SlidingIndicator(rail)
+        self._nav = QButtonGroup(self)
+        self._nav.setExclusive(True)
+        for index, (label, icon_name, page) in enumerate(
+            (
+                ("Library", "library", self._library),
+                ("Queue", "queue", self._queue_page),
+                ("Settings", "settings", self._settings_page),
+            )
+        ):
+            self._pages.addWidget(page)
+            entry = QToolButton()
+            entry.setText(label)
+            entry.setIcon(icons.icon(icon_name, TOKENS.muted, active=TOKENS.text, size=22))
+            entry.setIconSize(QSize(22, 22))
+            entry.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+            entry.setCheckable(True)
+            entry.setChecked(index == 0)
+            entry.setFixedSize(64, 60)
+            entry.setCursor(Qt.CursorShape.PointingHandCursor)
+            entry.setToolTip(f"{label} (Ctrl+{index + 1})")
+            self._nav.addButton(entry, index)
+            rail_layout.addWidget(entry, alignment=Qt.AlignmentFlag.AlignHCenter)
+        rail_layout.addStretch(1)
+        shield = QLabel()
+        sandboxed = self._services.context.sandboxed
+        shield.setPixmap(icons.pixmap("shield", TOKENS.success if sandboxed else TOKENS.faint, 20))
+        shield.setToolTip(
+            "Running inside the bubblewrap sandbox" if sandboxed else "Not sandboxed (see Settings)"
+        )
+        shield.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        rail_layout.addWidget(shield)
+        self._nav.idClicked.connect(self._switch_page)
+        rail.installEventFilter(self)
+
+        layout.addWidget(rail)
+        column = QVBoxLayout()
+        column.setContentsMargins(0, 0, 0, 0)
+        column.setSpacing(0)
+        self._update_banner = UpdateBanner()
+        column.addWidget(self._update_banner)
+        column.addWidget(self._pages, 1)
+        layout.addLayout(column, 1)
+        self.setCentralWidget(root)
+        return root
+
+    def _connect(self) -> None:
+        library = self._library
+        library.link_requested.connect(self._open_link)
+        library.media_requested.connect(self._open_media)
+        library.reveal_requested.connect(self._reveal_post)
+        library.copy_requested.connect(self._copy_text)
+        library.import_requested.connect(self._choose_export)
+        library.delete_requested.connect(self._delete_posts)
+        library.refetch_requested.connect(self._refetch)
+        library.favorite_requested.connect(self._set_favorite)
+        library.add_to_folder_requested.connect(self._add_to_folder)
+        library.remove_from_folder_requested.connect(self._remove_from_folder)
+        library.create_folder_requested.connect(self._create_folder)
+        library.rename_folder_requested.connect(self._rename_folder)
+        library.delete_folder_requested.connect(self._delete_folder)
+
+        queue = self._queue_page
+        queue.import_requested.connect(self._choose_export)
+        queue.paste_requested.connect(lambda: self._paste_links(""))
+        queue.archive_pending_requested.connect(self._archive_pending)
+        queue.retry_requested.connect(self._retry_failed)
+        queue.requeue_requested.connect(self._requeue)
+        queue.remove_requested.connect(self._forget_links)
+
+        self._settings_page.settings_submitted.connect(self._apply_settings)
+        self._settings_page.check_updates_requested.connect(
+            lambda: self._check_updates(manual=True)
+        )
+        self._update_banner.open_requested.connect(self._open_link)
+        self._update_banner.skip_requested.connect(self._skip_release)
+        self._settings_page.reveal_data_requested.connect(
+            lambda: self._opener.reveal_folder(self._services.context.paths.data)
+        )
+
+        self._queue.outcome.connect(self._on_outcome)
+        self._queue.progress.connect(self._queue_page.set_progress)
+        self._queue.drained.connect(self._on_drained)
+
+    def _install_shortcuts(self) -> None:
+        bindings = (
+            (QKeySequence.StandardKey.Paste, self._paste_from_clipboard),
+            (QKeySequence.StandardKey.Find, self._focus_search),
+            (QKeySequence("Ctrl+I"), self._choose_export),
+            (QKeySequence(Qt.Key.Key_Delete), self._delete_current),
+            (QKeySequence("Ctrl+1"), lambda: self._switch_page(0)),
+            (QKeySequence("Ctrl+2"), lambda: self._switch_page(1)),
+            (QKeySequence("Ctrl+3"), lambda: self._switch_page(2)),
+        )
+        for sequence, handler in bindings:
+            QShortcut(sequence, self, handler)
+
+    def _focus_search(self) -> None:
+        self._switch_page(0)
+        self._library.focus_search()
+
+    def _switch_page(self, index: int) -> None:
+        self._pages.setCurrentIndex(index)
+        self._nav.button(index).setChecked(True)
+        self._nav_indicator.follow(self._nav.button(index))
+        if self._pages.currentWidget() is self._settings_page:
+            self._measure_storage()
+
+    # -- importing ---------------------------------------------------------------------------
+
+    def _choose_export(self) -> None:
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Import Telegram export",
+            str(self._services.context.paths.inbox),
+            "Telegram export (result.json messages*.html *.json *.html);;All files (*)",
+            options=QFileDialog.Option.DontUseNativeDialog | QFileDialog.Option.ReadOnly,
+        )
+        if path:
+            self._import_export(Path(path))
+
+    def _import_export(self, path: Path) -> None:
+        self._toast.show_message(f"Reading {path.name}…")
+        self._io.submit(
+            lambda: load_saved_messages(path),
+            self._on_export_loaded,
+            self._on_import_failed,
+        )
+
+    def _on_export_loaded(self, discovered: list[DiscoveredLink]) -> None:
+        self._enqueue((d.link for d in discovered), source="telegram", found=len(discovered))
+
+    def _on_import_failed(self, error: Exception) -> None:
+        message = (
+            str(error)
+            if isinstance(error, ExportFormatError | OSError)
+            else "Unexpected file format."
+        )
+        self._toast.show_message(f"Import failed: {message}", ToastKind.ERROR, 6000)
+
+    def _paste_from_clipboard(self) -> None:
+        focused = QApplication.focusWidget()
+        if isinstance(focused, QLineEdit | QPlainTextEdit):
+            return  # let text fields handle their own paste
+        text = QGuiApplication.clipboard().text()
+        links = extract_post_links(text)
+        if links:
+            self._enqueue(links, source="clipboard", found=len(links))
+        else:
+            self._paste_links(text)
+
+    def _paste_links(self, initial: str) -> None:
+        dialog = PasteLinksDialog(initial, self)
+        if dialog.exec() and dialog.links:
+            self._enqueue(dialog.links, source="manual", found=len(dialog.links))
+
+    def _enqueue(self, links: Iterable[PostLink], *, source: str, found: int) -> None:
+        added = self._services.repository.enqueue(links, source)
+        self._refresh_queue()
+        if not found:
+            self._toast.show_message("No X post links found.", ToastKind.ERROR)
+            return
+        known = found - len(added)
+        detail = f" ({known} already known)" if known else ""
+        self._toast.show_message(
+            f"{len(added)} new post link{'s' * (len(added) != 1)} queued{detail}.",
+            ToastKind.SUCCESS,
+        )
+        if added and self._services.settings.auto_archive:
+            self._queue.submit(added)
+
+    # -- archiving ---------------------------------------------------------------------------
+
+    def _archive_pending(self) -> None:
+        self._queue.submit(self._services.repository.links_in(LinkState.PENDING))
+        self._refresh_queue()
+
+    def _retry_failed(self) -> None:
+        links = self._services.repository.links_in(LinkState.FAILED, LinkState.UNAVAILABLE)
+        self._requeue([link.post_id for link in links])
+
+    def _requeue(self, post_ids: list[str]) -> None:
+        repository = self._services.repository
+        repository.requeue(post_ids)
+        wanted = set(post_ids)
+        self._queue.submit(
+            link for link in repository.links_in(LinkState.PENDING) if link.post_id in wanted
+        )
+        self._refresh_queue()
+
+    def _forget_links(self, post_ids: list[str]) -> None:
+        self._services.repository.forget_links(
+            pid for pid in post_ids if not self._queue.is_active(pid)
+        )
+        self._refresh_queue()
+
+    def _on_outcome(self, outcome: ArchiveOutcome) -> None:
+        if outcome.archived is not None:
+            self._library.apply_entries(self._services.repository.entries([outcome.post_id]))
+        self._refresh_timer.start()
+
+    def _on_drained(self) -> None:
+        counts = self._services.repository.counts()
+        failed = counts[LinkState.FAILED] + counts[LinkState.UNAVAILABLE]
+        if failed:
+            self._toast.show_message(
+                f"Done. {failed} post(s) could not be archived (see Queue).", ToastKind.ERROR
+            )
+        else:
+            self._toast.show_message("All posts archived.", ToastKind.SUCCESS)
+        self._refresh_queue()
+
+    def _refresh_queue(self) -> None:
+        records = self._services.repository.links()
+        working = {r.post_id for r in records if self._queue.is_active(r.post_id)}
+        self._queue_page.set_records(records, working)
+
+    # -- post actions ------------------------------------------------------------------------
+
+    def _open_link(self, url: str) -> None:
+        self._opener.request_open(url, self)
+
+    def _open_media(self, payload: tuple[list, int]) -> None:  # type: ignore[type-arg]
+        items, start = payload
+        MediaViewer(items, start, self).exec()
+
+    def _copy_text(self, text: str) -> None:
+        QGuiApplication.clipboard().setText(text)
+        self._toast.show_message("Link copied to clipboard.")
+
+    def _reveal_post(self, post_id: str) -> None:
+        folder = self._services.media_store.folder(post_id)
+        if not self._opener.reveal_folder(folder):
+            self._toast.show_message("Folder path copied to clipboard.")
+
+    def _refetch(self, post_ids: list[str]) -> None:
+        self._requeue(post_ids)
+        noun = "post" if len(post_ids) == 1 else f"{len(post_ids)} posts"
+        self._toast.show_message(f"Downloading {noun} again…")
+
+    def _delete_current(self) -> None:
+        focused = QApplication.focusWidget()
+        if isinstance(focused, QLineEdit | QPlainTextEdit):
+            return
+        if self._pages.currentWidget() is self._library and (ids := self._library.selected_ids()):
+            self._delete_posts(ids)
+
+    def _delete_posts(self, post_ids: list[str]) -> None:
+        busy = [pid for pid in post_ids if self._queue.is_active(pid)]
+        post_ids = [pid for pid in post_ids if pid not in busy]
+        if not post_ids:
+            self._toast.show_message("Those posts are being downloaded right now.", ToastKind.ERROR)
+            return
+        repository = self._services.repository
+        entries = repository.entries(post_ids)
+        files = sum(len(e.archived.post.media) for e in entries)
+        count = len(entries)
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setIcon(QMessageBox.Icon.Warning)
+        box.setWindowTitle("Delete posts" if count > 1 else "Delete post")
+        box.setText(
+            f"Delete {count} posts from your library?"
+            if count > 1
+            else "Delete this post from your library?"
+        )
+        skipped = f" {len(busy)} post(s) currently downloading are skipped." if busy else ""
+        box.setInformativeText(
+            f"{files} media file(s), saved avatars and metadata are removed from disk. Deleted "
+            f"posts will not be downloaded again if they show up in a later import.{skipped}"
+        )
+        box.setStandardButtons(QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes)
+        box.button(QMessageBox.StandardButton.Yes).setText(
+            f"Delete {count}" if count > 1 else "Delete"
+        )
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        repository.delete_posts(post_ids)
+        for post_id in post_ids:
+            self._services.media_store.delete(post_id)
+        self._library.remove(post_ids)
+        self._refresh_queue()
+        self._toast.show_message(f"{count} post{'s' * (count != 1)} deleted.")
+
+    # -- organisation ------------------------------------------------------------------------
+
+    def _set_favorite(self, post_ids: list[str], favorite: bool) -> None:
+        self._services.repository.set_favorite(post_ids, favorite)
+        self._reload_entries(post_ids)
+        verb = "added to" if favorite else "removed from"
+        self._toast.show_message(
+            f"{len(post_ids)} post{'s' * (len(post_ids) != 1)} {verb} favorites."
+        )
+
+    def _add_to_folder(self, post_ids: list[str], folder_id: int) -> None:
+        self._services.repository.add_to_folder(folder_id, post_ids)
+        self._reload_entries(post_ids)
+        self._toast.show_message(f"Added to “{self._folder_name(folder_id)}”.", ToastKind.SUCCESS)
+
+    def _remove_from_folder(self, post_ids: list[str], folder_id: int) -> None:
+        self._services.repository.remove_from_folder(folder_id, post_ids)
+        self._reload_entries(post_ids)
+        self._toast.show_message(f"Removed from “{self._folder_name(folder_id)}”.")
+
+    def _create_folder(self, name: str, post_ids: list[str]) -> None:
+        try:
+            folder = self._services.repository.create_folder(name)
+        except FolderNameError as exc:
+            self._toast.show_message(str(exc), ToastKind.ERROR)
+            return
+        self._library.set_folders(self._services.repository.folders())
+        if post_ids:
+            self._add_to_folder(post_ids, folder.id)
+        else:
+            self._toast.show_message(f"Folder “{folder.name}” created.", ToastKind.SUCCESS)
+
+    def _rename_folder(self, folder_id: int, name: str) -> None:
+        try:
+            self._services.repository.rename_folder(folder_id, name)
+        except FolderNameError as exc:
+            self._toast.show_message(str(exc), ToastKind.ERROR)
+            return
+        self._library.set_folders(self._services.repository.folders())
+
+    def _delete_folder(self, folder_id: int) -> None:
+        name = self._folder_name(folder_id)
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setIcon(QMessageBox.Icon.Question)
+        box.setWindowTitle("Delete folder")
+        box.setText(f"Delete the folder “{name}”?")
+        box.setInformativeText("Only the folder is removed. Its posts stay in your library.")
+        box.setStandardButtons(QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes)
+        box.button(QMessageBox.StandardButton.Yes).setText("Delete folder")
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            return
+        repository = self._services.repository
+        repository.delete_folder(folder_id)
+        self._library.set_folders(repository.folders())
+        self._library.set_entries(repository.entries())
+
+    def _upgrade_legacy_gifs(self) -> None:
+        """Convert GIFs archived as MP4 by older versions into animated WebP, in the background."""
+        candidates = [
+            entry.archived
+            for entry in self._services.repository.entries()
+            if needs_animation_upgrade(entry.archived.post) and not self._queue.is_active(entry.id)
+        ]
+        if not candidates:
+            return
+        archiver = self._services.archiver
+        remaining = len(candidates)
+        converted = 0
+
+        def settle(post_id: str | None) -> None:
+            # One job per post: each converted post shows up as soon as it is ready.
+            nonlocal remaining, converted
+            remaining -= 1
+            if post_id is not None:
+                converted += 1
+                self._reload_entries([post_id])
+            if remaining == 0 and converted:
+                noun = "post" if converted == 1 else "posts"
+                self._toast.show_message(f"Converted GIFs in {converted} {noun} to animated WebP.")
+
+        for archived in candidates:
+            self._convert.submit(
+                partial(_upgrade_one, archiver, archived), settle, lambda _error: settle(None)
+            )
+
+    def _reload_entries(self, post_ids: list[str]) -> None:
+        self._library.apply_entries(self._services.repository.entries(post_ids))
+
+    def _folder_name(self, folder_id: int) -> str:
+        folders = {f.id: f.name for f in self._services.repository.folders()}
+        return folders.get(folder_id, "folder")
+
+    # -- settings ----------------------------------------------------------------------------
+
+    def _apply_settings(self, settings: Settings) -> None:
+        motion.set_enabled(settings.animations)
+        was_checking = self._services.settings.check_updates
+        needs_restart = self._services.update_settings(settings)
+        if settings.check_updates and not was_checking:
+            self._update_timer.start()
+            self._check_updates()
+        elif not settings.check_updates:
+            self._update_timer.stop()
+        self._runner.set_max_threads(settings.parallel_downloads)
+        if needs_restart:  # everything else applies silently, as it changes
+            self._toast.show_message("Restart Yamori to use the new proxy.")
+
+    # -- updates -----------------------------------------------------------------------------
+
+    def _check_updates(self, manual: bool = False) -> None:
+        self._settings_page.set_update_status("Checking GitHub…")
+        self._io.submit(
+            self._updates.check,
+            partial(self._on_update_checked, manual),
+            partial(self._on_update_failed, manual),
+        )
+
+    def _on_update_checked(self, manual: bool, release: Release | None) -> None:
+        if release is None:
+            self._settings_page.set_update_status(f"Yamori {self._updates.current}, up to date")
+            if manual:
+                self._toast.show_message("You're on the newest Yamori.", ToastKind.SUCCESS)
+            return
+        self._settings_page.set_update_status(f"Yamori {release.version} is available")
+        if manual or release.version != self._services.settings.skipped_version:
+            self._update_banner.show_release(release.version, release.url, release.notes)
+
+    def _on_update_failed(self, manual: bool, error: Exception) -> None:
+        log.info("Update check failed: %s", error)
+        self._settings_page.set_update_status(f"Yamori {self._updates.current}, check failed")
+        if manual:
+            self._toast.show_message(f"Couldn't reach GitHub: {error}", ToastKind.ERROR, 6000)
+
+    def _skip_release(self, version: str) -> None:
+        self._update_banner.hide()
+        skipped = self._services.settings.model_copy(update={"skipped_version": version})
+        self._services.update_settings(skipped)
+        self._settings_page.load(skipped)
+        self._toast.show_message(f"Okay, I won't bring up {version} again.")
+
+    def _measure_storage(self) -> None:
+        store = self._services.media_store
+        self._io.submit(
+            store.size_on_disk, lambda size: self._settings_page.set_storage_usage(file_size(size))
+        )
+
+    # -- Qt events ---------------------------------------------------------------------------
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:
+        # Keep the nav highlight under the checked button whenever the rail is laid out anew.
+        if event.type() in {QEvent.Type.Show, QEvent.Type.Resize}:
+            # Look the checked button up when the timer fires, not now: a page switch may
+            # land in between, and following a stale button left the pill on the old page.
+            QTimer.singleShot(0, self._place_nav_indicator)
+        return super().eventFilter(watched, event)
+
+    def showEvent(self, event: QShowEvent) -> None:
+        super().showEvent(event)
+        handle = self.windowHandle()
+        if handle is not None:
+            motion.ticker().attach(handle)  # pace animations by this window's frames
+
+    def _place_nav_indicator(self) -> None:
+        checked = self._nav.checkedButton()
+        if checked is not None:
+            self._nav_indicator.follow(checked, animate=False)
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        if self._droppable(event.mimeData()):
+            event.acceptProposedAction()
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        mime = event.mimeData()
+        local = [Path(url.toLocalFile()) for url in mime.urls() if url.isLocalFile()]
+        exports = [p for p in local if p.is_dir() or p.suffix.lower() in _EXPORT_SUFFIXES]
+        if exports:
+            self._import_export(exports[0])
+        elif mime.hasText():
+            links = extract_post_links(mime.text())
+            self._enqueue(links, source="drop", found=len(links))
+        event.acceptProposedAction()
+
+    @staticmethod
+    def _droppable(mime: QMimeData) -> bool:
+        return mime.hasUrls() or mime.hasText()
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        self._toast.reposition()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._runner.shutdown()
+        self._io.shutdown()
+        self._images.loader.shutdown()
+        self._convert.shutdown()
+        super().closeEvent(event)

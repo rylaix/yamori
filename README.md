@@ -1,0 +1,260 @@
+<p align="center">
+  <img src="docs/branding/readme/hero.png" alt="Yamori 夜守, a Rylaix tool: the posts you saved, kept offline. Sandboxed. No account. Lunari keeps watch. Lunari sits on a rooftop under a violet night sky, looking out over the city." width="100%">
+</p>
+
+<p align="center">
+  <img alt="python: 3.12+" src="https://img.shields.io/badge/python-3.12%2B-a97cff?style=for-the-badge&labelColor=0d0b1c&logo=python&logoColor=f4f1ff">
+  <img alt="qt: PySide6" src="https://img.shields.io/badge/qt-PySide6-8b5cf6?style=for-the-badge&labelColor=0d0b1c&logo=qt&logoColor=f4f1ff">
+  <img alt="runs on: Linux" src="https://img.shields.io/badge/runs%20on-Linux-ff5fa8?style=for-the-badge&labelColor=0d0b1c&logo=linux&logoColor=f4f1ff">
+  <img alt="sandbox: bubblewrap" src="https://img.shields.io/badge/sandbox-bubblewrap-67e8f9?style=for-the-badge&labelColor=0d0b1c">
+  <img alt="account: none needed" src="https://img.shields.io/badge/account-none%20needed-67e6a2?style=for-the-badge&labelColor=0d0b1c">
+  <br>
+  <a href="LICENSE"><img alt="code: GPL-3.0-only" src="https://img.shields.io/badge/code-GPL--3.0--only-a97cff?style=for-the-badge&labelColor=0d0b1c"></a>
+  <a href="https://scorecard.dev/viewer/?uri=github.com/rylaix/yamori"><img alt="OpenSSF Scorecard" src="https://api.scorecard.dev/projects/github.com/rylaix/yamori/badge?style=for-the-badge"></a>
+  <a href="BRAND-LICENSE.md"><img alt="brand and art: all rights reserved" src="https://img.shields.io/badge/brand%20%26%20art-all%20rights%20reserved-ff5fa8?style=for-the-badge&labelColor=0d0b1c"></a>
+</p>
+
+<p align="center">
+  <b>Yamori 夜守</b> · <i>ya·mo·ri</i>, "the night watch" · a tool from the <a href="https://rylaix.com">Rylaix universe</a> (夜桜の宇宙)
+</p>
+
+<br>
+
+Yamori started with my own Telegram *Saved Messages*, where I'd been dropping X links "for later"
+for years. When I went back, some of the posts had vanished: deleted, suspended, or quietly
+age-gated. Yamori takes every link you saved, downloads the full post (text, every photo, video
+and GIF at full quality, author, quoted posts) and keeps it on your disk, where nobody can take
+it back.
+
+You don't log in anywhere. Paste the links, or give Yamori the `.json` file Telegram Desktop
+exports for you; it reads the links and nothing else. It archives X posts today, and Pinterest
+is next.
+
+<p align="center">
+  <img src="docs/branding/readme/lunari.png" alt="Lunari at her desk, chin on her hand, smiling at a glowing monitor. Her speech bubble: Hi! I live in the corner of rylaix.com, and here I watch over your archive. Paste me a few links, or give me the .json file Telegram makes for you. I never need your password. I keep every post. No take-backs." width="100%">
+</p>
+
+<br>
+
+<img src="docs/branding/readme/h-what.png" alt="01 · What it does" width="100%">
+
+<p align="center">
+  <img src="docs/branding/readme/features.png" alt="Six features: Links in, nothing else (paste links, or give it the .json Telegram makes for you; no login, no password). The whole post (photos, video and GIFs at full quality, text, author and quotes). Rescues the vanished (FxTwitter, then the Wayback Machine). A library to browse (grid, search, favourites, folders, lightbox, player). Sandboxed and account-free. Feels alive (spring physics, inertial scrolling, the Yozakura theme)." width="100%">
+</p>
+
+<details>
+<summary><b>Everything it does, in detail</b></summary>
+<br>
+
+- Paste links (Ctrl+V), drop text on the window, or import Telegram Desktop's *Export chat
+  history* file. Every X link found is queued.
+- Each post is archived whole: photos, videos, GIFs (saved as animated WebP), text, links,
+  author, avatar, banner, bio and quoted posts. A post's folder stays readable without Yamori.
+- If X won't serve a post anonymously, Yamori asks FxTwitter. If the post is gone, it checks
+  whether the Wayback Machine kept a copy.
+- The library has a media-first grid, full-text search, photo, video and text filters,
+  favourites, folders, batch actions, a lightbox and a video player.
+- The grid reflows from one column to six, the folders panel tucks away, and on narrow windows
+  a post opens over the grid.
+- Animations run on spring physics, and scrolling is inertial with rubber-band edges. One
+  switch in Settings turns all of it off.
+- Once a day Yamori asks GitHub whether a new release is out, and Lunari tells you when one
+  is. Nothing is downloaded or installed for you, and Settings can turn the check off.
+- The Yozakura theme shares rylaix.com's palette, DM Sans and JetBrains Mono, and the orb mark.
+  Lunari keeps you company in empty views.
+
+</details>
+
+<br>
+
+<img src="docs/branding/readme/h-look.png" alt="02 · A look inside" width="100%">
+
+<p align="center">
+  <img src="docs/branding/readme/screens.png" alt="The library: a grid of saved posts with the selected post open on the right, and the same library on a narrow window with a post open over the grid" width="100%">
+</p>
+
+<p align="center">
+  <img src="docs/branding/readme/gallery.png" alt="Four screenshots. Nothing selected: Lunari in the empty post pane says Pick a post, I'll hold the rest. The queue, with archived, pending, failed and unavailable links. A post open beside the grid with its author card and full-size picture. Settings for sources, downloads and motion." width="100%">
+</p>
+
+<br>
+
+<img src="docs/branding/readme/h-start.png" alt="03 · Quick start" width="100%">
+
+Download `Yamori-<version>-x86_64.AppImage` from the
+[latest release](https://github.com/rylaix/yamori/releases/latest) and run it:
+
+```bash
+chmod +x Yamori-*-x86_64.AppImage
+./Yamori-*-x86_64.AppImage        # starts inside the bubblewrap sandbox when bwrap is installed
+```
+
+Python, Qt and every library Yamori needs are inside the file. Your library lives in a
+`yamori-data` folder next to the AppImage, so moving the two together moves everything. For
+the sandbox you need `bwrap` (package `bubblewrap`), and `ffmpeg` turns GIFs into animated
+WebP. If the AppImage won't start because FUSE is missing, add `--appimage-extract-and-run`.
+
+Each release is built by GitHub Actions from a signed tag. To check that your download is
+exactly what was built:
+
+```bash
+sha256sum -c SHA256SUMS                                  # the file arrived intact
+gh attestation verify Yamori-*-x86_64.AppImage -R rylaix/yamori \
+    --signer-workflow rylaix/yamori/.github/workflows/build.yml   # built by this repo's release workflow
+```
+
+To run from a source folder instead (a clone, or the release's `yamori-<version>.tar.gz`):
+
+```bash
+./run-sandboxed.sh    # recommended: runs inside a bubblewrap sandbox
+./run.sh              # the same, without the sandbox
+```
+
+The first start creates a virtualenv inside the project folder and installs pinned,
+hash-checked dependencies. You need Python ≥ 3.12, `ffmpeg` (to turn GIFs into animated WebP) and,
+for the sandbox, `bwrap` (package `bubblewrap`).
+
+<br>
+
+<img src="docs/branding/readme/h-telegram.png" alt="04 · Getting your links in" width="100%">
+
+<p align="center">
+  <img src="docs/branding/readme/ways-in.png" alt="Two ways in. Way 01, paste links: copy X links from anywhere and press Ctrl+V, or drop text on the window. Way 02, one .json file: Telegram Desktop exports your Saved Messages to a file you keep, and Yamori takes the post links from it and ignores the rest. Never asked for: phone number, password, login code, Telegram session, X account, cookies. Lunari: Just links. Keep your secrets." width="100%">
+</p>
+
+The quickest way in is to paste. Copy X links from anywhere, press Ctrl+V in Yamori or drop the
+text on its window, and every post link in it joins the queue.
+
+If your links live in Telegram, export them once:
+
+1. In Telegram Desktop open **Saved Messages** → **⋮** → **Export chat history**.
+2. Untick all media types (only text is needed) and set **Format: Machine-readable JSON**.
+3. Save the export into this project's `inbox/` folder. (Flatpak Telegram may only be able to
+   write to `~/Downloads`; copy the `ChatExport_…` folder into `inbox/` afterwards.)
+4. In Yamori, choose **Import Telegram export** (Ctrl+I) and pick `result.json`.
+
+A full account export (Settings → Advanced → Export Telegram data) works too; Yamori reads only
+the Saved Messages chat in it. HTML exports (`messages.html`) work as well.
+
+What happens to that file:
+
+- You make it yourself, in Telegram Desktop, and it stays on your disk. Yamori never connects
+  to Telegram, so it never sees your phone number, password, login code or session.
+- Yamori pulls the X post links out of the file and stores only those: the post ID and the
+  account name. Your other messages are ignored and nothing from them is copied.
+- Once the import finishes you can delete the export; Yamori doesn't need it again.
+- Nothing from the export is sent anywhere. The only network requests fetch the posts
+  themselves, from the sources listed below.
+
+Yamori reads an export because Telegram's local database is encrypted with your account keys,
+and opening it would mean holding your session. The export works the same for the native
+package, Flatpak, AppImage and Snap.
+
+<br>
+
+<img src="docs/branding/readme/h-sources.png" alt="05 · Where posts come from" width="100%">
+
+| | Source | When |
+|:-:|---|---|
+| 1 | X's embed endpoint (`cdn.syndication.twimg.com`) | First-party and anonymous. Always tried first. |
+| 2 | FxTwitter (`api.fxtwitter.com`) | A third party, used by default only when X refuses a post. Settings → *Use FxTwitter*: never, as fallback, or preferred. |
+| 3 | Wayback Machine (`web.archive.org`) | The last resort for deleted, suspended or restricted posts. If archive.org saved the post's page while it was public, Yamori recovers its text, author and photos. Videos, quotes and engagement counts can't be recovered. |
+| next | Pinterest | Planned: pins and boards, archived the same way. |
+
+Media comes from X's own CDN (`pbs.twimg.com`, `video.twimg.com`), or from archive.org's copy for
+recovered posts. Third parties see which post IDs you look up; nothing else is sent.
+
+<br>
+
+<img src="docs/branding/readme/h-inside.png" alt="06 · Inside Yamori" width="100%">
+
+## Security model
+
+| Concern | Measure |
+|---|---|
+| Executing content | Nothing from a post, export or API is ever executed or auto-opened. Text is HTML-escaped, and names, bios and errors are always rendered as plain text. Links in rendered text point at an opaque side table, so Qt can't follow them by itself. |
+| Opening links | Every link goes through a safety check and a confirmation dialog. Non-web schemes (`javascript:`, `file:`, …), credentials in URLs and invisible or bidi characters are refused. Look-alike Unicode domains (shown as punycode), raw IPs, plain HTTP, odd ports and link shorteners need an extra "I understand" tick. |
+| Network | HTTPS only, to an allowlist of hosts, checked on every redirect hop. Downloads are size-capped while streaming. `~/.netrc` and proxy environment variables are ignored. No cookies, accounts or API keys. The update check reads one small JSON file from `api.github.com` and only ever links to this repository's releases page. |
+| Downloaded files | Content is verified by magic bytes. File names and extensions are always generated by Yamori. Posts are built in a staging folder and swapped in atomically. Image decoding is memory-capped against decompression bombs. |
+| Portability | All state (`.venv`, caches, `data/`, Qt, fontconfig and Mesa caches via redirected XDG dirs, TMPDIR) lives in this folder. Nothing is written to `$HOME` or system paths. |
+| Supply chain | Three direct runtime dependencies (PySide6, httpx, pydantic), pinned in `requirements.lock` with SHA-256 hashes and installed with `--require-hashes --only-binary=:all:`, so no build scripts run. |
+| Releases | Built by GitHub Actions from a signed tag, with every action pinned to a commit hash. Every build tool the build downloads is checked against a SHA-256, and nothing downloaded is executed while building. The build runs in an isolated reusable workflow and signs its provenance (SLSA Build Level 3, `gh attestation verify`). Publishing waits for the maintainer's approval, release tags can't be moved or deleted, and published releases are immutable. |
+| Sandbox | `run-sandboxed.sh` and the AppImage: bubblewrap with every namespace unshared except network, `/usr` read-only, a minimal `/etc`, no `/home`, no D-Bus, private `/proc` and `/tmp`, all capabilities dropped. Only the project folder is writable. Inside the sandbox, confirmed links are copied to the clipboard instead of starting a browser. |
+
+## Is Yamori the right tool?
+
+| If you want… | Use |
+|---|---|
+| Your Telegram-saved X posts archived without an X account, sandboxed, with a library to browse | Yamori |
+| Bulk downloads from X and hundreds of other sites, from a command line, with your account cookies | [gallery-dl](https://github.com/mikf/gallery-dl) |
+| Videos from almost anywhere | [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
+| A heavy-duty, tag-everything personal media archive | [Hydrus Network](https://github.com/hydrusnetwork/hydrus) |
+
+<details>
+<summary><b>Layout on disk</b></summary>
+<br>
+
+```
+data/
+  library.sqlite3            index of links and posts
+  settings.json
+  logs/yamori.log
+  posts/<post id>/
+    post.json                normalized post + the provider's raw response
+    avatar.jpg  banner.jpg
+    media_01.jpg  media_02.mp4  media_02_preview.jpg  media_03.webp (GIF)
+    q_avatar.jpg  q_media_01.jpg   (quoted post)
+inbox/                       drop Telegram exports here
+```
+
+</details>
+
+<details>
+<summary><b>Architecture</b></summary>
+<br>
+
+```
+src/yamori/
+  bootstrap.py, paths.py     environment confinement, project-local layout, logging
+  config.py                  validated settings (pydantic)
+  domain/                    immutable models, X link parsing (no I/O, no Qt)
+  sources/telegram_export.py Telegram Desktop JSON/HTML export reader
+  net/http.py                allowlisted, size-capped HTTPS client
+  providers/                 X embed, FxTwitter and Wayback strategies, fallback chain
+  storage/                   SQLite repository, media store (staging, sniffing)
+  services/                  archiver, GIF conversion, link safety, composition root
+  ui/                        PySide6 pages, grid tiles, motion and scroll physics, theme
+packaging/                   the shared bubblewrap sandbox, the AppImage build
+.github/workflows/           CI checks, Scorecard, and releases built from signed tags
+```
+
+Layers depend inward only: `ui → services → providers/storage/net → domain`.
+
+</details>
+
+## License
+
+Yamori's source code is free software under the GNU General Public License, version 3 only
+(GPL-3.0-only). The full text is in [LICENSE](LICENSE), and [NOTICE](NOTICE) has the summary.
+
+The GPL covers the code and nothing else. The names Yamori, 夜守, Rylaix and Lunari, the orb
+mark, the Lunari character and every picture in this repository (the app's portraits, the
+README art and the screenshots) belong to Rylaix, all rights reserved. You may pass them on
+only inside an unmodified copy of Yamori. A fork must take a new name and remove all of them,
+and none of it may be redrawn, reused elsewhere, or used to train or prompt an AI model.
+[BRAND-LICENSE.md](BRAND-LICENSE.md) has the full terms.
+
+DM Sans and JetBrains Mono are third-party fonts, bundled under the SIL Open Font License 1.1
+(`src/yamori/ui/fonts/`).
+
+Yamori is a personal archiving tool. It is not affiliated with or endorsed by X Corp., Telegram,
+FxTwitter or the Internet Archive. Archive what you're allowed to keep, respect the people who
+made it, and don't redistribute other people's work.
+
+<br>
+
+<p align="center">
+  <img src="docs/branding/readme/outro.png" alt="Saved. Kept. Yours. Lunari leans on a glowing vending machine in a night alley, can in hand: Want one? ...Mine." width="100%">
+</p>
+
+<p align="center"><sub>Lunari character art © Rylaix · made under the night sakura · <a href="https://rylaix.com">rylaix.com</a></sub></p>

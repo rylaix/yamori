@@ -1,0 +1,68 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+# Push a signed tag vX.Y.Z and this releases it:
+#   1. build.yml builds the AppImage and the source archive and signs their provenance;
+#   2. the publish job waits in the "release" environment until the maintainer approves it,
+#      then creates the GitHub release, with the tag's message as the release notes.
+# The build can't write anything; the publish job runs no build code. Actions are pinned to
+# commit hashes, release tags are protected, and published releases are immutable.
+name: Release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    uses: ./.github/workflows/build.yml
+
+  publish:
+    name: Publish the release
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    environment:
+      name: release
+      url: https://github.com/${{ github.repository }}/releases/tag/${{ github.ref_name }}
+    permissions:
+      contents: write
+      attestations: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release
+          path: dist
+      - name: Verify the files before publishing them
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (cd dist && sha256sum --check --quiet SHA256SUMS)
+          for file in dist/Yamori-*.AppImage dist/yamori-*.tar.gz; do
+            gh attestation verify "$file" -R "$GITHUB_REPOSITORY" \
+              --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/build.yml"
+          done
+      - name: Release notes from the tag message
+        run: |
+          # Checkout may leave a lightweight copy of the tag; fetch the annotated one.
+          git fetch --force --no-tags origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME"
+          git tag --list --format='%(contents:body)' "$GITHUB_REF_NAME" > notes.md
+          if [[ ! -s notes.md ]]; then
+            echo "The tag $GITHUB_REF_NAME has no message body for the release notes" >&2
+            exit 1
+          fi
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag \
+            --title "Yamori ${GITHUB_REF_NAME#v}" --notes-file notes.md

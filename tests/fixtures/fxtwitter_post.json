@@ -1,0 +1,54 @@
+{
+  "code": 200,
+  "message": "OK",
+  "tweet": {
+    "id": "1700000000000000002",
+    "text": "gif time https://example.org/",
+    "raw_text": {
+      "text": "gif time https://t.co/x",
+      "facets": [
+        {
+          "type": "url",
+          "indices": [
+            9,
+            32
+          ],
+          "original": "https://t.co/x",
+          "replacement": "https://example.org/",
+          "display": "example.org"
+        }
+      ]
+    },
+    "author": {
+      "id": "333",
+      "name": "Gif Poster",
+      "screen_name": "gifposter",
+      "description": "bio",
+      "avatar_url": "https://pbs.twimg.com/profile_images/3/c_200x200.jpg",
+      "banner_url": "https://pbs.twimg.com/profile_banners/333/1",
+      "verification": {
+        "verified": true
+      }
+    },
+    "created_timestamp": 1767000000,
+    "lang": "en",
+    "possibly_sensitive": true,
+    "replies": 1,
+    "retweets": 2,
+    "likes": 42,
+    "quotes": 0,
+    "bookmarks": 3,
+    "views": 1000,
+    "media": {
+      "all": [
+        {
+          "type": "gif",
+          "url": "https://video.twimg.com/tweet_video/G.mp4",
+          "thumbnail_url": "https://pbs.twimg.com/tweet_video_thumb/G.jpg",
+          "width": 480,
+          "height": 270
+        }
+      ]
+    }
+  }
+}

@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Yamori
+GenericName=Post archiver
+Comment=The posts you saved, kept offline
+Exec=yamori
+Icon=yamori
+Terminal=false
+Categories=Network;Utility;
+Keywords=archive;x;twitter;telegram;offline;
+StartupWMClass=yamori

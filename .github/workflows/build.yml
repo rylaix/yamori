@@ -1,0 +1,67 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+# Builds the AppImage and the source archive and signs their build provenance. Only
+# release.yml calls this workflow. Keeping the build in a reusable workflow isolates it from
+# the caller, and the provenance names this file as the builder: SLSA Build Level 3.
+# Verify a download with:
+#   gh attestation verify FILE -R rylaix/yamori --signer-workflow rylaix/yamori/.github/workflows/build.yml
+name: Build
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build AppImage and source archive
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.13"
+      - name: Tag matches the version in the code
+        run: |
+          version="$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' src/yamori/__init__.py)"
+          if [[ "v$version" != "$GITHUB_REF_NAME" ]]; then
+            echo "Tag $GITHUB_REF_NAME does not match __version__ $version" >&2
+            exit 1
+          fi
+      - name: Packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends squashfs-tools zsync
+      - name: Build the AppImage
+        env:
+          HOST_PYTHON: python
+        run: ./packaging/appimage/build.sh
+      - name: Build the source archive
+        run: ./pack.sh
+      - name: Checksums
+        working-directory: dist
+        run: sha256sum Yamori-*.AppImage Yamori-*.AppImage.zsync yamori-*.tar.gz > SHA256SUMS
+      - name: Signed build provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/Yamori-*.AppImage
+            dist/yamori-*.tar.gz
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release
+          if-no-files-found: error
+          path: |
+            dist/Yamori-*.AppImage
+            dist/Yamori-*.AppImage.zsync
+            dist/yamori-*.tar.gz
+            dist/SHA256SUMS
+

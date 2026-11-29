@@ -1,0 +1,369 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+"""SQLite index of links and archived posts.
+
+The database only contains text. It runs with `secure_delete` so deleted posts are
+overwritten on disk, and with `trusted_schema=OFF` as defense in depth against a tampered file.
+"""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import threading
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from pathlib import Path
+from typing import Final
+
+from pydantic import ValidationError
+
+from yamori.domain.links import PostLink
+from yamori.domain.models import ArchivedPost
+
+log = logging.getLogger(__name__)
+
+
+class LinkState(StrEnum):
+    PENDING = "pending"
+    ARCHIVED = "archived"
+    FAILED = "failed"
+    UNAVAILABLE = "unavailable"
+    DISMISSED = "dismissed"
+    """Deleted by the user; kept so that re-importing the same export won't resurrect it."""
+
+
+@dataclass(frozen=True, slots=True)
+class LinkRecord:
+    post_id: str
+    handle: str | None
+    source: str
+    state: LinkState
+    error: str | None
+    attempts: int
+    discovered_at: datetime
+    updated_at: datetime
+
+    @property
+    def link(self) -> PostLink:
+        return PostLink(self.post_id, self.handle)
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryEntry:
+    """An archived post plus the user's organisation of it."""
+
+    archived: ArchivedPost
+    favorite: bool = False
+    folders: frozenset[int] = frozenset()
+
+    @property
+    def id(self) -> str:
+        return self.archived.id
+
+
+@dataclass(frozen=True, slots=True)
+class Folder:
+    id: int
+    name: str
+
+
+class FolderNameError(ValueError):
+    """Empty, too long, or already used folder name."""
+
+
+MAX_FOLDER_NAME: Final = 60
+
+# Each entry upgrades the schema by one version; applied in order, each in a transaction.
+_MIGRATIONS: Final = (
+    """
+CREATE TABLE IF NOT EXISTS links (
+    post_id       TEXT PRIMARY KEY,
+    handle        TEXT,
+    source        TEXT NOT NULL,
+    state         TEXT NOT NULL,
+    error         TEXT,
+    attempts      INTEGER NOT NULL DEFAULT 0,
+    discovered_at TEXT NOT NULL,
+    updated_at    TEXT NOT NULL
+) STRICT;
+CREATE INDEX IF NOT EXISTS links_state ON links(state);
+
+CREATE TABLE IF NOT EXISTS posts (
+    post_id     TEXT PRIMARY KEY,
+    archived_at TEXT NOT NULL,
+    document    TEXT NOT NULL
+) STRICT;
+""",
+    """
+ALTER TABLE posts ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0;
+
+CREATE TABLE folders (
+    id         INTEGER PRIMARY KEY,
+    name       TEXT NOT NULL UNIQUE COLLATE NOCASE,
+    created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE folder_posts (
+    folder_id INTEGER NOT NULL REFERENCES folders(id) ON DELETE CASCADE,
+    post_id   TEXT NOT NULL REFERENCES posts(post_id) ON DELETE CASCADE,
+    added_at  TEXT NOT NULL,
+    PRIMARY KEY (folder_id, post_id)
+) STRICT;
+CREATE INDEX folder_posts_post ON folder_posts(post_id);
+""",
+)
+
+
+def _now() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+class Repository:
+    def __init__(self, path: Path) -> None:
+        self._lock = threading.RLock()
+        self._db = sqlite3.connect(path, check_same_thread=False, isolation_level=None)
+        self._db.row_factory = sqlite3.Row
+        for pragma in (
+            "journal_mode = WAL",
+            "synchronous = NORMAL",
+            "foreign_keys = ON",
+            "secure_delete = ON",
+            "trusted_schema = OFF",
+        ):
+            self._db.execute(f"PRAGMA {pragma}")
+        self._migrate()
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[sqlite3.Connection]:
+        with self._lock:
+            self._db.execute("BEGIN IMMEDIATE")
+            try:
+                yield self._db
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+            self._db.execute("COMMIT")
+
+    def _migrate(self) -> None:
+        with self._lock:
+            (version,) = self._db.execute("PRAGMA user_version").fetchone()
+            if version > len(_MIGRATIONS):
+                raise RuntimeError("Library was created by a newer version of yamori")
+            for target, script in enumerate(_MIGRATIONS[version:], start=version + 1):
+                self._db.executescript(
+                    f"BEGIN IMMEDIATE;\n{script}\nPRAGMA user_version = {target};\nCOMMIT;"
+                )
+
+    # -- links -----------------------------------------------------------------------------
+
+    def enqueue(self, links: Iterable[PostLink], source: str) -> list[PostLink]:
+        """Record new links as pending; return the ones that were not known before."""
+        added: list[PostLink] = []
+        now = _now()
+        with self._transaction() as db:
+            for link in links:
+                cursor = db.execute(
+                    "INSERT OR IGNORE INTO links"
+                    " (post_id, handle, source, state, discovered_at, updated_at)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (link.post_id, link.handle, source, LinkState.PENDING, now, now),
+                )
+                if cursor.rowcount:
+                    added.append(link)
+        return added
+
+    def links(self) -> list[LinkRecord]:
+        with self._lock:
+            rows = self._db.execute("SELECT * FROM links ORDER BY discovered_at DESC").fetchall()
+        return [_to_record(row) for row in rows]
+
+    def links_in(self, *states: LinkState) -> list[PostLink]:
+        placeholders = ", ".join("?" for _ in states)
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT post_id, handle FROM links WHERE state IN ({placeholders})"  # noqa: S608
+                " ORDER BY discovered_at",
+                tuple(states),
+            ).fetchall()
+        return [PostLink(row["post_id"], row["handle"]) for row in rows]
+
+    def mark(self, post_id: str, state: LinkState, error: str | None = None) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE links SET state = ?, error = ?, updated_at = ?,"
+                " attempts = attempts + (? IN ('archived', 'failed', 'unavailable'))"
+                " WHERE post_id = ?",
+                (state, error, _now(), state, post_id),
+            )
+
+    def requeue(self, post_ids: Iterable[str]) -> None:
+        with self._transaction() as db:
+            db.executemany(
+                "UPDATE links SET state = 'pending', error = NULL, updated_at = ?"
+                " WHERE post_id = ?",
+                [(_now(), pid) for pid in post_ids],
+            )
+
+    def forget_links(self, post_ids: Iterable[str]) -> None:
+        with self._transaction() as db:
+            db.executemany(
+                "DELETE FROM links"
+                " WHERE post_id = ? AND post_id NOT IN (SELECT post_id FROM posts)",
+                [(pid,) for pid in post_ids],
+            )
+
+    def counts(self) -> dict[LinkState, int]:
+        with self._lock:
+            rows = self._db.execute("SELECT state, COUNT(*) FROM links GROUP BY state").fetchall()
+        counts = dict.fromkeys(LinkState, 0)
+        counts.update({LinkState(state): n for state, n in rows})
+        return counts
+
+    # -- posts -----------------------------------------------------------------------------
+
+    def save_post(self, archived: ArchivedPost) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "INSERT INTO posts (post_id, archived_at, document) VALUES (?, ?, ?)"
+                " ON CONFLICT(post_id) DO UPDATE SET"
+                " archived_at = excluded.archived_at, document = excluded.document",
+                (archived.id, archived.archived_at.isoformat(), archived.model_dump_json()),
+            )
+
+    def post(self, post_id: str) -> ArchivedPost | None:
+        with self._lock:
+            row = self._db.execute(
+                "SELECT post_id, document FROM posts WHERE post_id = ?", (post_id,)
+            ).fetchone()
+        return _to_post(row) if row else None
+
+    def entries(self, post_ids: Iterable[str] | None = None) -> list[LibraryEntry]:
+        """Library entries (newest archived first), optionally limited to `post_ids`."""
+        query = (
+            "SELECT p.post_id, p.document, p.favorite, group_concat(fp.folder_id) AS folders"
+            " FROM posts p LEFT JOIN folder_posts fp ON fp.post_id = p.post_id"
+        )
+        params: tuple[str, ...] = ()
+        if post_ids is not None:
+            params = tuple(post_ids)
+            query += f" WHERE p.post_id IN ({', '.join('?' for _ in params)})"
+        query += " GROUP BY p.post_id ORDER BY p.archived_at DESC"
+        with self._lock:
+            rows = self._db.execute(query, params).fetchall()
+        return [entry for row in rows if (entry := _to_entry(row)) is not None]
+
+    def delete_posts(self, post_ids: Iterable[str]) -> None:
+        """Remove posts (and their folder memberships); keep their links as dismissed."""
+        now = _now()
+        ids = [(pid,) for pid in post_ids]
+        with self._transaction() as db:
+            db.executemany("DELETE FROM posts WHERE post_id = ?", ids)
+            db.executemany(
+                "UPDATE links SET state = 'dismissed', error = NULL, updated_at = ?"
+                " WHERE post_id = ?",
+                [(now, pid) for (pid,) in ids],
+            )
+
+    def delete_post(self, post_id: str) -> None:
+        self.delete_posts([post_id])
+
+    # -- organisation ----------------------------------------------------------------------
+
+    def set_favorite(self, post_ids: Iterable[str], favorite: bool) -> None:
+        with self._transaction() as db:
+            db.executemany(
+                "UPDATE posts SET favorite = ? WHERE post_id = ?",
+                [(int(favorite), pid) for pid in post_ids],
+            )
+
+    def folders(self) -> list[Folder]:
+        with self._lock:
+            rows = self._db.execute("SELECT id, name FROM folders ORDER BY name").fetchall()
+        return [Folder(row["id"], row["name"]) for row in rows]
+
+    def create_folder(self, name: str) -> Folder:
+        clean = _folder_name(name)
+        try:
+            with self._transaction() as db:
+                cursor = db.execute(
+                    "INSERT INTO folders (name, created_at) VALUES (?, ?)", (clean, _now())
+                )
+        except sqlite3.IntegrityError as exc:
+            raise FolderNameError(f"A folder named '{clean}' already exists.") from exc
+        assert cursor.lastrowid is not None
+        return Folder(cursor.lastrowid, clean)
+
+    def rename_folder(self, folder_id: int, name: str) -> None:
+        clean = _folder_name(name)
+        try:
+            with self._transaction() as db:
+                db.execute("UPDATE folders SET name = ? WHERE id = ?", (clean, folder_id))
+        except sqlite3.IntegrityError as exc:
+            raise FolderNameError(f"A folder named '{clean}' already exists.") from exc
+
+    def delete_folder(self, folder_id: int) -> None:
+        """Delete the folder only; its posts stay in the library."""
+        with self._transaction() as db:
+            db.execute("DELETE FROM folders WHERE id = ?", (folder_id,))
+
+    def add_to_folder(self, folder_id: int, post_ids: Iterable[str]) -> None:
+        now = _now()
+        with self._transaction() as db:
+            db.executemany(
+                "INSERT OR IGNORE INTO folder_posts (folder_id, post_id, added_at)"
+                " SELECT ?, post_id, ? FROM posts WHERE post_id = ?",
+                [(folder_id, now, pid) for pid in post_ids],
+            )
+
+    def remove_from_folder(self, folder_id: int, post_ids: Iterable[str]) -> None:
+        with self._transaction() as db:
+            db.executemany(
+                "DELETE FROM folder_posts WHERE folder_id = ? AND post_id = ?",
+                [(folder_id, pid) for pid in post_ids],
+            )
+
+
+def _folder_name(name: str) -> str:
+    clean = " ".join(name.split())
+    if not clean:
+        raise FolderNameError("Folder name cannot be empty.")
+    if len(clean) > MAX_FOLDER_NAME:
+        raise FolderNameError(f"Folder names are limited to {MAX_FOLDER_NAME} characters.")
+    return clean
+
+
+def _to_entry(row: sqlite3.Row) -> LibraryEntry | None:
+    archived = _to_post(row)
+    if archived is None:
+        return None
+    folders = frozenset(int(f) for f in (row["folders"] or "").split(",") if f)
+    return LibraryEntry(archived, bool(row["favorite"]), folders)
+
+
+def _to_record(row: sqlite3.Row) -> LinkRecord:
+    return LinkRecord(
+        post_id=row["post_id"],
+        handle=row["handle"],
+        source=row["source"],
+        state=LinkState(row["state"]),
+        error=row["error"],
+        attempts=row["attempts"],
+        discovered_at=datetime.fromisoformat(row["discovered_at"]),
+        updated_at=datetime.fromisoformat(row["updated_at"]),
+    )
+
+
+def _to_post(row: sqlite3.Row) -> ArchivedPost | None:
+    try:
+        return ArchivedPost.model_validate_json(row["document"])
+    except ValidationError:
+        log.exception("Skipping corrupt library entry %s", row["post_id"])
+        return None

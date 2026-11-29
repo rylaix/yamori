@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+# Entry point of the Yamori AppImage.
+#
+# Your library lives in a "yamori-data" folder next to the AppImage (or in $YAMORI_HOME),
+# never in hidden folders of your home directory. When bubblewrap is installed, Yamori runs
+# in the same sandbox as ./run-sandboxed.sh: the AppImage is read-only and the data folder is
+# the only writable place. Start it with --no-sandbox to run without one.
+set -euo pipefail
+
+HERE="$(dirname -- "$(readlink -f -- "${BASH_SOURCE[0]}")")"
+if [[ -n "${APPIMAGE:-}" ]]; then
+    default_root="$(dirname -- "$APPIMAGE")/yamori-data"
+else
+    default_root="$HERE/../yamori-data"
+fi
+ROOT="${YAMORI_HOME:-$default_root}"
+mkdir -p -- "$ROOT"
+ROOT="$(cd -- "$ROOT" && pwd -P)"
+
+PYTHON="$HERE/@PYTHON@"
+export YAMORI_HOME="$ROOT"
+export PYTHONNOUSERSITE=1
+export PYTHONPATH="$HERE/opt/yamori"
+export PYTHONPYCACHEPREFIX="$ROOT/.cache/pycache"
+unset PYTHONHOME PYTHONSTARTUP
+
+sandbox=1
+if [[ "${1:-}" == "--no-sandbox" ]]; then
+    sandbox=0
+    shift
+fi
+if (( sandbox )) && command -v bwrap >/dev/null; then
+    # shellcheck source=../sandbox.bash
+    source "$HERE/opt/yamori/sandbox.bash"
+    yamori_sandbox_args "$ROOT"
+    SANDBOX_ARGS+=(--ro-bind "$HERE" "$HERE")
+    exec bwrap "${SANDBOX_ARGS[@]}" "$PYTHON" -s -m yamori "$@"
+fi
+if (( sandbox )); then
+    echo "Yamori: bubblewrap (bwrap) is not installed, so this runs without the sandbox." >&2
+fi
+exec "$PYTHON" -s -m yamori "$@"
