@@ -8,6 +8,7 @@ from typing import Any
 
 import pytest
 
+from tests.conftest import InProcessParser
 from yamori.domain.models import MediaKind
 from yamori.net.http import NetworkError
 from yamori.providers.base import FallbackProvider, FetchedPost, PostUnavailableError, ProviderError
@@ -15,13 +16,15 @@ from yamori.providers.fxtwitter import FxTwitterProvider
 from yamori.providers.syndication import SyndicationProvider, embed_token
 from yamori.providers.wayback import WaybackProvider, parse_cdx
 
+PARSER = InProcessParser()
+
 
 class StubHttp:
     def __init__(self, payload: Any) -> None:
-        self.payload = payload
+        self.body = payload if isinstance(payload, bytes) else json.dumps(payload).encode()
 
-    def get_json(self, url: str, **_: Any) -> Any:
-        return self.payload
+    def get_bytes(self, url: str, **_: Any) -> bytes:
+        return self.body
 
 
 def _load(fixtures: Path, name: str) -> Any:
@@ -29,7 +32,7 @@ def _load(fixtures: Path, name: str) -> Any:
 
 
 def test_syndication_maps_photo_video_and_quote(fixtures: Path) -> None:
-    provider = SyndicationProvider(StubHttp(_load(fixtures, "syndication_post.json")))  # type: ignore[arg-type]
+    provider = SyndicationProvider(StubHttp(_load(fixtures, "syndication_post.json")), PARSER)  # type: ignore[arg-type]
     post = provider.fetch("1700000000000000001").post
 
     assert post.author.handle == "example_user"
@@ -44,7 +47,7 @@ def test_syndication_maps_photo_video_and_quote(fixtures: Path) -> None:
 
 
 def test_syndication_tombstone_is_unavailable() -> None:
-    provider = SyndicationProvider(StubHttp({"__typename": "TweetTombstone"}))  # type: ignore[arg-type]
+    provider = SyndicationProvider(StubHttp({"__typename": "TweetTombstone"}), PARSER)  # type: ignore[arg-type]
     with pytest.raises(PostUnavailableError):
         provider.fetch("1")
 
@@ -52,12 +55,12 @@ def test_syndication_tombstone_is_unavailable() -> None:
 def test_syndication_drops_non_https_media(fixtures: Path) -> None:
     payload = _load(fixtures, "syndication_post.json")
     payload["mediaDetails"][0]["media_url_https"] = "http://evil.example/x.jpg"
-    post = SyndicationProvider(StubHttp(payload)).fetch("1").post  # type: ignore[arg-type]
+    post = SyndicationProvider(StubHttp(payload), PARSER).fetch("1").post  # type: ignore[arg-type]
     assert [m.kind for m in post.media] == [MediaKind.VIDEO]
 
 
 def test_fxtwitter_maps_media(fixtures: Path) -> None:
-    provider = FxTwitterProvider(StubHttp(_load(fixtures, "fxtwitter_post.json")))  # type: ignore[arg-type]
+    provider = FxTwitterProvider(StubHttp(_load(fixtures, "fxtwitter_post.json")), PARSER)  # type: ignore[arg-type]
     post = provider.fetch("1700000000000000002").post
 
     assert post.author.banner_url is not None
@@ -113,16 +116,16 @@ class _WaybackHttp:
         self.cdx, self.page, self.cdx_failures = cdx, page, cdx_failures
         self.requested: list[str] = []
 
-    def get_json(self, url: str, **_: Any) -> Any:
+    def get_bytes(self, url: str, **_: Any) -> bytes:
         self.requested.append(url)
+        if "/cdx/" not in url:
+            return self.page.encode()
         if self.cdx_failures:
             self.cdx_failures -= 1
-            raise NetworkError("Response was not valid JSON")  # "Temporarily Offline" page
-        return self.cdx if "Example_User" in url else [["timestamp", "original"]]
-
-    def get_text(self, url: str, **_: Any) -> str:
-        self.requested.append(url)
-        return self.page
+            return b"<html>Temporarily Offline</html>"  # served in place of JSON
+        return json.dumps(
+            self.cdx if "Example_User" in url else [["timestamp", "original"]]
+        ).encode()
 
 
 _CDX_ROWS = [
@@ -132,7 +135,7 @@ _CDX_ROWS = [
 
 
 def _wayback(http: _WaybackHttp) -> WaybackProvider:
-    return WaybackProvider(http, sleep=lambda _: None)  # type: ignore[arg-type]
+    return WaybackProvider(http, PARSER, sleep=lambda _: None)  # type: ignore[arg-type]
 
 
 def test_wayback_recovers_text_photos_and_date_from_archived_page() -> None:
@@ -158,10 +161,10 @@ def test_wayback_retries_while_archive_is_temporarily_offline() -> None:
 
 def test_wayback_uses_copies_found_while_another_lookup_fails() -> None:
     class _HalfOffline(_WaybackHttp):
-        def get_json(self, url: str, **kwargs: Any) -> Any:
-            if "x.com" in url:
-                raise NetworkError("Response was not valid JSON")
-            return super().get_json(url, **kwargs)
+        def get_bytes(self, url: str, **kwargs: Any) -> bytes:
+            if "/cdx/" in url and "x.com" in url:
+                raise NetworkError("connection reset")
+            return super().get_bytes(url, **kwargs)
 
     assert _wayback(_HalfOffline(_CDX_ROWS)).fetch("1494607684670263297", "Example_User")
 

@@ -10,6 +10,8 @@ never talks to Telegram's servers.
 
 Both export formats are supported: machine-readable JSON (result.json, preferred) and HTML
 (messages*.html). The parser only reads text; nothing in the export is executed or followed.
+The app finds and reads the files; a parser worker reads their contents, and every link it
+reports is checked again here before it is used.
 """
 
 from __future__ import annotations
@@ -23,9 +25,12 @@ from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Final
 
-from yamori.domain.links import PostLink, extract_post_links
+from yamori.domain.links import PostLink, extract_post_links, parse_post_link
+from yamori.isolation.contract import IsolationError, Parser, TaskFailedError
 
 MAX_EXPORT_BYTES: Final = 1 << 30  # 1 GiB, far above any realistic text-only export
+_PARSE_TIMEOUT_S: Final = 300.0
+_LATEST_UNIXTIME: Final = 1 << 34
 _SAVED_MESSAGES_TYPE: Final = "saved_messages"
 _HTML_PAGE: Final = re.compile(r"^messages(\d*)\.html?$", re.IGNORECASE)
 
@@ -41,34 +46,99 @@ class DiscoveredLink:
     sent_at: datetime | None = None
 
 
-def load_saved_messages(path: Path) -> list[DiscoveredLink]:
+def load_saved_messages(path: Path, parser: Parser) -> list[DiscoveredLink]:
     """Extract distinct X post links from a Telegram export file or export folder."""
     if path.is_dir():
         result_json = path / "result.json"
         if result_json.is_file():
-            return _from_json(result_json)
+            return _checked_links(_parse(parser, "telegram.json", result_json))
         pages = _html_pages(path)
         if not pages:
             raise ExportFormatError("This folder contains neither result.json nor messages.html.")
-        return _from_html(pages)
+        return _from_pages(pages, parser)
 
     suffix = path.suffix.lower()
     if suffix == ".json":
-        return _from_json(path)
+        return _checked_links(_parse(parser, "telegram.json", path))
     if suffix in {".html", ".htm"}:
         # Telegram splits long chats into messages.html, messages2.html, ...; picking any one
         # page imports the whole set, never just a slice of it.
         siblings = _html_pages(path.parent) if _HTML_PAGE.match(path.name) else []
-        return _from_html(siblings or [path])
+        return _from_pages(siblings or [path], parser)
     raise ExportFormatError("Choose result.json (JSON export) or messages.html (HTML export).")
+
+
+def _from_pages(pages: Iterable[Path], parser: Parser) -> list[DiscoveredLink]:
+    discovered: dict[str, DiscoveredLink] = {}
+    for page in pages:
+        for found in _checked_links(_parse(parser, "telegram.html", page)):
+            discovered.setdefault(found.link.post_id, found)
+    return list(discovered.values())
+
+
+def _parse(parser: Parser, task: str, path: Path) -> object:
+    try:
+        reply = parser.run(task, _read_bounded(path), timeout=_PARSE_TIMEOUT_S)
+    except TaskFailedError as exc:
+        if exc.kind == "format":
+            raise ExportFormatError(exc.message) from exc
+        raise ExportFormatError(f"{path.name} could not be read: {exc.message}") from exc
+    except IsolationError as exc:
+        raise ExportFormatError(f"{path.name} could not be read: {exc}") from exc
+    return reply.meta.get("links")
+
+
+def _checked_links(rows: object) -> list[DiscoveredLink]:
+    """Links reported by a parser worker, each one validated again before it is used."""
+    if not isinstance(rows, list):
+        raise ExportFormatError("The parser process returned no links.")
+    links: list[DiscoveredLink] = []
+    for row in rows:
+        if not isinstance(row, list) or len(row) != 4:
+            raise ExportFormatError("The parser process returned an invalid link.")
+        post_id, handle, message_id, sent = row
+        link = PostLink(post_id, handle) if isinstance(post_id, str) else None
+        if (
+            link is None
+            or not (handle is None or isinstance(handle, str))
+            or parse_post_link(link.canonical_url) != link
+            or not (message_id is None or _is_int(message_id))
+            or not (sent is None or (_is_int(sent) and 0 <= sent < _LATEST_UNIXTIME))
+        ):
+            raise ExportFormatError("The parser process returned an invalid link.")
+        sent_at = datetime.fromtimestamp(sent, tz=UTC) if sent is not None else None
+        links.append(DiscoveredLink(link, message_id, sent_at))
+    return links
+
+
+def _is_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+# -- inside a parser worker ----------------------------------------------------------------
+
+
+def read_json_export(data: bytes) -> dict[str, Any]:
+    """Links in a JSON export (result.json). Runs in a parser worker."""
+    return {"links": [_row(found) for found in _from_json(data)]}
+
+
+def read_html_page(data: bytes) -> dict[str, Any]:
+    """Links in one page of an HTML export. Runs in a parser worker."""
+    return {"links": [_row(found) for found in _from_html(data)]}
+
+
+def _row(found: DiscoveredLink) -> list[object]:
+    sent = int(found.sent_at.timestamp()) if found.sent_at is not None else None
+    return [found.link.post_id, found.link.handle, found.message_id, sent]
 
 
 # -- JSON --------------------------------------------------------------------------------
 
 
-def _from_json(path: Path) -> list[DiscoveredLink]:
+def _from_json(data: bytes) -> list[DiscoveredLink]:
     try:
-        document = json.loads(_read_bounded(path))
+        document = json.loads(data)
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ExportFormatError(f"Not a valid JSON export: {exc}") from exc
     if not isinstance(document, dict):
@@ -171,17 +241,13 @@ def _html_pages(folder: Path) -> list[Path]:
     return sorted(pages, key=page_number)
 
 
-def _from_html(pages: Iterable[Path]) -> list[DiscoveredLink]:
-    discovered: dict[str, DiscoveredLink] = {}
-    for page in pages:
-        collector = _TextAndHrefCollector()
-        try:
-            collector.feed(_read_bounded(page).decode("utf-8", errors="replace"))
-        except AssertionError as exc:  # HTMLParser signals hopeless markup this way
-            raise ExportFormatError(f"Malformed HTML in {page.name}") from exc
-        for link in extract_post_links("\n".join(collector.chunks)):
-            discovered.setdefault(link.post_id, DiscoveredLink(link))
-    return list(discovered.values())
+def _from_html(data: bytes) -> list[DiscoveredLink]:
+    collector = _TextAndHrefCollector()
+    try:
+        collector.feed(data.decode("utf-8", errors="replace"))
+    except AssertionError as exc:  # HTMLParser signals hopeless markup this way
+        raise ExportFormatError("Malformed HTML in the export") from exc
+    return [DiscoveredLink(link) for link in extract_post_links("\n".join(collector.chunks))]
 
 
 def _read_bounded(path: Path) -> bytes:

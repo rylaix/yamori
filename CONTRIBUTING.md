@@ -42,6 +42,11 @@ really doesn't fit, ignore it on that one line and say why in a comment.
 - **Tests.** New behaviour comes with tests in `tests/`, and a bug fix comes with a test
   that fails without the fix. Anything that handles data from the network, an export file or
   the user (parsing, links, paths, HTML, images) needs tests for hostile input too.
+- **Untrusted input stays in the parser processes.** Anything that parses or decodes data
+  from the network or from an export file runs as a task in `src/yamori/isolation/tasks.py`,
+  never in the app itself, and the app checks what the task returns before using it. Give a
+  new task a warm-up sample: workers lose all file access before they read input, so
+  everything a task needs has to be loaded by then.
 - **Passing checks.** All of the checks above.
 - **Signed commits.** `main` only accepts signed commits. Set up commit signing with
   [SSH or GPG](https://docs.github.com/en/authentication/managing-commit-signature-verification).

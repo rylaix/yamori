@@ -18,6 +18,7 @@ from typing import Any, Final
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from yamori.domain.models import Author, Engagement, MediaItem, MediaKind, Post, TextLink
+from yamori.isolation.contract import Parser, load_json
 from yamori.net.http import SafeHttpClient
 from yamori.providers.base import (
     MAX_QUOTE_DEPTH,
@@ -30,6 +31,7 @@ from yamori.providers.base import (
     full_size_avatar,
     https_only,
     kind_from_wire,
+    parse_post,
 )
 
 _ENDPOINT: Final = "https://cdn.syndication.twimg.com/tweet-result"
@@ -121,27 +123,35 @@ def embed_token(post_id: str) -> str:
 
 
 class SyndicationProvider:
-    def __init__(self, http: SafeHttpClient) -> None:
+    def __init__(self, http: SafeHttpClient, parser: Parser) -> None:
         self._http = http
+        self._parser = parser
 
     @property
     def name(self) -> str:
         return "x-embed"
 
     def fetch(self, post_id: str, handle: str | None = None) -> FetchedPost:
-        raw = call_api(
-            lambda: self._http.get_json(
+        body = call_api(
+            lambda: self._http.get_bytes(
                 _ENDPOINT,
                 allowed_hosts=_API_HOSTS,
                 params={"id": post_id, "token": embed_token(post_id), "lang": "en"},
             )
         )
-        if not isinstance(raw, dict) or not raw:
-            raise PostUnavailableError("not found or not public")
-        if raw.get("__typename") == "TweetTombstone":
-            raise PostUnavailableError("restricted by X (age-gated, protected or removed)")
-        post = build_post(lambda: _to_post(raw, depth=0))
+        post, raw = parse_post(self._parser, "x-embed", body)
         return FetchedPost(post=post, raw=raw, provider=self.name)
+
+
+def read_response(body: bytes) -> dict[str, Any]:
+    """Parse an embed response into a post. Runs in a parser worker."""
+    raw = load_json(body)
+    if not isinstance(raw, dict) or not raw:
+        raise PostUnavailableError("not found or not public")
+    if raw.get("__typename") == "TweetTombstone":
+        raise PostUnavailableError("restricted by X (age-gated, protected or removed)")
+    post = build_post(lambda: _to_post(raw, depth=0))
+    return {"post": post.model_dump(mode="json"), "raw": raw}
 
 
 def _to_post(raw: Mapping[str, Any], depth: int) -> Post:

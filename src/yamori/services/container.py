@@ -8,6 +8,7 @@ from dataclasses import dataclass
 
 from yamori.bootstrap import BootContext
 from yamori.config import FxTwitterMode, Settings, SettingsStore
+from yamori.isolation import Parser, WorkerPool
 from yamori.net.http import HttpOptions, SafeHttpClient
 from yamori.providers import (
     FallbackProvider,
@@ -22,9 +23,9 @@ from yamori.storage.media_store import MediaStore
 from yamori.storage.repository import Repository
 
 
-def build_provider(settings: Settings, http: SafeHttpClient) -> PostProvider:
-    official = SyndicationProvider(http)
-    fxtwitter = FxTwitterProvider(http)
+def build_provider(settings: Settings, http: SafeHttpClient, parser: Parser) -> PostProvider:
+    official = SyndicationProvider(http, parser)
+    fxtwitter = FxTwitterProvider(http, parser)
     match settings.fxtwitter:
         case FxTwitterMode.OFF:
             chain: list[PostProvider] = [official]
@@ -33,7 +34,7 @@ def build_provider(settings: Settings, http: SafeHttpClient) -> PostProvider:
         case FxTwitterMode.PREFERRED:
             chain = [fxtwitter, official]
     if settings.wayback:
-        chain.append(WaybackProvider(http))  # always last: slow, and only partial data
+        chain.append(WaybackProvider(http, parser))  # always last: slow, and only partial data
     return chain[0] if len(chain) == 1 else FallbackProvider(chain)
 
 
@@ -43,6 +44,7 @@ class AppServices:
     settings_store: SettingsStore
     settings: Settings
     http: SafeHttpClient
+    parser: WorkerPool
     repository: Repository
     media_store: MediaStore
     archiver: Archiver
@@ -53,27 +55,31 @@ class AppServices:
         settings_store = SettingsStore(paths.settings_file)
         settings = settings_store.load()
         http = SafeHttpClient(HttpOptions(proxy_url=settings.proxy_url))
+        parser = WorkerPool()
         repository = Repository(paths.database)
         media_store = MediaStore(paths.posts, http)
         media_store.sweep_leftovers()
         archiver = Archiver(
-            provider=build_provider(settings, http),
+            provider=build_provider(settings, http, parser),
             store=media_store,
             repository=repository,
             max_media_bytes=settings.max_media_bytes,
             animation_encoder=AnimationEncoder.discover(),
         )
-        return cls(context, settings_store, settings, http, repository, media_store, archiver)
+        return cls(
+            context, settings_store, settings, http, parser, repository, media_store, archiver
+        )
 
     def update_settings(self, settings: Settings) -> bool:
         """Persist and apply `settings`. Returns True if a restart is needed to apply all."""
         self.settings_store.save(settings)
         needs_restart = settings.proxy_url != self.settings.proxy_url
-        self.archiver.provider = build_provider(settings, self.http)
+        self.archiver.provider = build_provider(settings, self.http, self.parser)
         self.archiver.max_media_bytes = settings.max_media_bytes
         self.settings = settings
         return needs_restart
 
     def close(self) -> None:
         self.http.close()
+        self.parser.close()
         self.repository.close()

@@ -3,17 +3,20 @@
 """Ask GitHub whether a newer Yamori release is out.
 
 Read-only: the check fetches one small JSON document from api.github.com and never downloads
-or runs anything. Release notes are shown as plain text, and the only link the app will offer
-is a release page of this repository, whatever the response says.
+or runs anything. A parser worker reads the response. Release notes are shown as plain text,
+and the only link the app will offer is a release page of this repository, whatever the
+response says.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import Final, Protocol
+from typing import Any, Final, Protocol
 
 from yamori import __version__
+from yamori.isolation.contract import Parser, load_json
 from yamori.net.http import HttpStatusError
 
 REPOSITORY: Final = "rylaix/yamori"
@@ -21,13 +24,14 @@ API_HOST: Final = "api.github.com"
 LATEST_URL: Final = f"https://{API_HOST}/repos/{REPOSITORY}/releases/latest"
 RELEASES_PAGE: Final = f"https://github.com/{REPOSITORY}/releases/"
 _RESPONSE_LIMIT: Final = 256 << 10
+_PARSE_TIMEOUT_S: Final = 20.0
 _NOTES_LIMIT: Final = 280
 _VERSION: Final = re.compile(r"v?(\d{1,4})\.(\d{1,4})\.(\d{1,4})")
 _MARKDOWN_NOISE: Final = re.compile(r"^[#>*\-\s]+|[*_`]")
 
 
-class JsonClient(Protocol):
-    def get_json(self, url: str, *, allowed_hosts: set[str], max_bytes: int) -> object: ...
+class BytesClient(Protocol):
+    def get_bytes(self, url: str, *, allowed_hosts: set[str], max_bytes: int) -> bytes: ...
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,18 +80,47 @@ def summarize_notes(body: str) -> str:
     return text
 
 
+def read_release(body: bytes, current: str) -> dict[str, Any]:
+    """The newer release a GitHub response describes, if any. Runs in a parser worker."""
+    release = newer_release(load_json(body), current)
+    if release is None:
+        return {"release": None}
+    return {"release": {"version": release.version, "url": release.url, "notes": release.notes}}
+
+
+def checked_release(value: object, current: str) -> Release | None:
+    """A release reported by a parser worker, held to the same rules as above."""
+    if value is None:
+        return None
+    if not isinstance(value, Mapping):
+        raise ValueError("The parser process returned an invalid release")
+    version, url, notes = value.get("version"), value.get("url"), value.get("notes")
+    if not (isinstance(version, str) and isinstance(url, str) and isinstance(notes, str)):
+        raise ValueError("The parser process returned an invalid release")
+    latest, installed = parse_version(version), parse_version(current)
+    if latest is None or installed is None or latest <= installed:
+        raise ValueError("The parser process returned an invalid release")
+    if not url.startswith(RELEASES_PAGE) or len(url) > 300 or not url.isprintable():
+        url = RELEASES_PAGE + "latest"
+    return Release(".".join(str(part) for part in latest), url, notes[:_NOTES_LIMIT])
+
+
 class UpdateChecker:
-    def __init__(self, http: JsonClient, current: str = __version__) -> None:
+    def __init__(self, http: BytesClient, parser: Parser, current: str = __version__) -> None:
         self._http = http
+        self._parser = parser
         self.current = current
 
     def check(self) -> Release | None:
         try:
-            payload = self._http.get_json(
+            body = self._http.get_bytes(
                 LATEST_URL, allowed_hosts={API_HOST}, max_bytes=_RESPONSE_LIMIT
             )
         except HttpStatusError as exc:
             if exc.status == 404:  # nothing has been released yet
                 return None
             raise
-        return newer_release(payload, self.current)
+        reply = self._parser.run(
+            "release", body, args={"current": self.current}, timeout=_PARSE_TIMEOUT_S
+        )
+        return checked_release(reply.meta.get("release"), self.current)

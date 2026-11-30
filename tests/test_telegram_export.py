@@ -4,10 +4,17 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from yamori.sources.telegram_export import ExportFormatError, load_saved_messages
+from tests.conftest import InProcessParser
+from yamori.sources.telegram_export import ExportFormatError
+from yamori.sources.telegram_export import load_saved_messages as _load_saved_messages
+
+
+def load_saved_messages(path: Path) -> list[Any]:
+    return _load_saved_messages(path, InProcessParser())
 
 
 def _message(

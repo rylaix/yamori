@@ -90,7 +90,7 @@ class MainWindow(QMainWindow):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(_REFRESH_DEBOUNCE_MS)
         self._refresh_timer.timeout.connect(self._refresh_queue)
-        self._updates = UpdateChecker(services.http)
+        self._updates = UpdateChecker(services.http, services.parser)
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(_UPDATE_INTERVAL_MS)
         self._update_timer.timeout.connect(self._check_updates)
@@ -264,7 +264,7 @@ class MainWindow(QMainWindow):
     def _import_export(self, path: Path) -> None:
         self._toast.show_message(f"Reading {path.name}…")
         self._io.submit(
-            lambda: load_saved_messages(path),
+            lambda: load_saved_messages(path, self._services.parser),
             self._on_export_loaded,
             self._on_import_failed,
         )

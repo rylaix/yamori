@@ -1,0 +1,168 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+"""The jobs a parser worker can be given, by name. Imported only inside the worker."""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Callable, Mapping
+from datetime import datetime
+from typing import Any, Final
+
+from PySide6.QtCore import QBuffer, QByteArray, QIODevice
+from PySide6.QtGui import QColor, QImage, QImageWriter
+
+from yamori.isolation import imaging
+from yamori.isolation.contract import TaskFailedError, failure, success
+from yamori.providers import fxtwitter, syndication, wayback
+from yamori.providers.base import PostUnavailableError, ProviderError
+from yamori.services.updates import read_release
+from yamori.sources.telegram_export import ExportFormatError, read_html_page, read_json_export
+
+Task = Callable[[Mapping[str, Any], bytes], tuple[dict[str, Any], bytes]]
+
+
+def _provider(read: Callable[[bytes], dict[str, Any]]) -> Task:
+    def task(_: Mapping[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+        try:
+            return read(payload), b""
+        except PostUnavailableError as exc:
+            raise TaskFailedError("unavailable", str(exc)) from exc
+        except ProviderError as exc:
+            raise TaskFailedError("provider", str(exc)) from exc
+
+    return task
+
+
+def _wayback_page(args: Mapping[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+    snapshot = wayback.Snapshot(
+        _text_arg(args, "timestamp", r"[0-9]{14}"), _text_arg(args, "original", r"https?://\S+")
+    )
+    post_id = _text_arg(args, "post_id", r"[0-9]{1,20}")
+    return _provider(lambda body: wayback.read_page(body, post_id, snapshot))(args, payload)
+
+
+def _telegram(read: Callable[[bytes], dict[str, Any]]) -> Task:
+    def task(_: Mapping[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+        try:
+            return read(payload), b""
+        except ExportFormatError as exc:
+            raise TaskFailedError("format", str(exc)) from exc
+
+    return task
+
+
+def _release(args: Mapping[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+    return read_release(payload, _text_arg(args, "current", r"[0-9]{1,4}(?:\.[0-9]{1,4}){2}")), b""
+
+
+def _text_arg(args: Mapping[str, Any], name: str, pattern: str) -> str:
+    value = args.get(name)
+    if not isinstance(value, str) or len(value) > 4096 or not re.fullmatch(pattern, value):
+        raise TaskFailedError("arguments", f"invalid {name}")
+    return value
+
+
+TASKS: Final[Mapping[str, Task]] = {
+    "x-embed": _provider(syndication.read_response),
+    "fxtwitter": _provider(fxtwitter.read_response),
+    "wayback.cdx": _provider(wayback.read_cdx),
+    "wayback.page": _wayback_page,
+    "telegram.json": _telegram(read_json_export),
+    "telegram.html": _telegram(read_html_page),
+    "release": _release,
+    "image.decode": imaging.decode,
+    "image.cover": imaging.cover,
+    "image.frames": imaging.frames,
+}
+
+
+def execute(task: object, args: object, payload: bytes) -> tuple[dict[str, Any], bytes]:
+    """Run one task. Never raises: every outcome is a reply for the app."""
+    handler = TASKS.get(task) if isinstance(task, str) else None
+    if handler is None or not isinstance(args, dict):
+        return failure("arguments", "unknown task or malformed arguments"), b""
+    try:
+        meta, data = handler(args, payload)
+    except TaskFailedError as exc:
+        return failure(exc.kind, exc.message), b""
+    except (RecursionError, MemoryError):
+        return failure("limits", "the input is too large or too deeply nested"), b""
+    except Exception as exc:  # a parser bug must not take the worker down
+        return failure("internal", f"{type(exc).__name__}: {exc}"), b""
+    return success(meta), data
+
+
+# -- warm-up -------------------------------------------------------------------------------
+
+# A minimal GIF: Qt can read GIFs but not write them.
+_GIF: Final = bytes.fromhex(
+    "47494638396101000100800000000000ffffff21f90401000000002c00000000010001000002024401003b"
+)
+_EMBED: Final = (
+    b'{"id_str": "2", "text": "a &amp; b https://t.co/x", "created_at": "2020-01-01T00:00:00.000Z",'
+    b' "user": {"id_str": "1", "name": "N", "screen_name": "n"}, "entities": {"urls": [{"url":'
+    b' "https://t.co/x", "expanded_url": "https://example.com/", "display_url": "example.com"}]},'
+    b' "mediaDetails": [{"type": "video", "media_url_https": "https://pbs.twimg.com/p.jpg",'
+    b' "video_info": {"variants": [{"url": "https://video.twimg.com/v.mp4", "content_type":'
+    b' "video/mp4", "bitrate": 1}]}}], "quoted_tweet": {"id_str": "x"}}'
+)
+_FXTWITTER: Final = (
+    b'{"code": 200, "tweet": {"id": "2", "text": "t", "created_timestamp": 1, "author": {"id": "1",'
+    b' "name": "N", "screen_name": "n"}, "media": {"all": [{"type": "photo", "url":'
+    b' "https://pbs.twimg.com/media/a.jpg"}]}}}'
+)
+_PAGE: Final = (
+    b"<html><head><title>N (@n) on X</title>"
+    b'<meta property="og:url" content="https://x.com/n/status/1494607684670263297">'
+    b'<meta property="og:description" content="&#x201C;t&amp;t&#x201D;">'
+    b'<meta property="og:image" content="https://pbs.twimg.com/media/a.jpg"></head></html>'
+)
+_TELEGRAM: Final = (
+    b'{"messages": [{"id": 1, "type": "message", "date_unixtime": "1", "text": ["see ",'
+    b' {"type": "link", "text": "https://x.com/n/status/2"}]}]}'
+)
+_RELEASE: Final = b'{"tag_name": "v9.9.9", "html_url": "https://example.com/", "body": "# A\\n*b*"}'
+
+
+def warm_up() -> None:
+    """Run every task once on a small sample, so it is fully loaded before confinement."""
+    imaging.configure()
+    datetime.strptime("2022", "%Y")  # loads the _strptime module, which happens on first use
+    samples: list[tuple[str, dict[str, Any], bytes]] = [
+        ("x-embed", {}, _EMBED),
+        ("x-embed", {}, b'{"__typename": "TweetTombstone"}'),
+        ("x-embed", {}, b"<html>not json</html>"),
+        ("fxtwitter", {}, _FXTWITTER),
+        ("wayback.cdx", {}, b'[["timestamp", "original"], ["20220218094044", "https://x.com/"]]'),
+        (
+            "wayback.page",
+            {"post_id": "1494607684670263297", "timestamp": "20220218094044",
+             "original": "https://twitter.com/n/status/1494607684670263297"},
+            _PAGE,
+        ),
+        ("telegram.json", {}, _TELEGRAM),
+        ("telegram.html", {}, b"<p><a href='https://x.com/n/status/2'>x</a><script>s</script>"),
+        ("release", {"current": "1.0.0"}, _RELEASE),
+    ]  # fmt: skip
+    for image in _sample_images():
+        samples += [
+            ("image.decode", {"max_side": 4}, image),
+            ("image.cover", {"width": 2, "height": 2}, image),
+            ("image.frames", {"max_side": 4, "budget": 1 << 20}, image),
+        ]
+    for task, args, payload in samples:
+        execute(task, args, payload)
+
+
+def _sample_images() -> list[bytes]:
+    images = [_GIF]
+    source = QImage(8, 8, QImage.Format.Format_ARGB32)
+    source.fill(QColor("#336699"))
+    for encoder in (b"png", b"jpeg", b"webp"):
+        buffer = QBuffer()
+        buffer.open(QIODevice.OpenModeFlag.WriteOnly)
+        QImageWriter(buffer, QByteArray(encoder)).write(source)
+        buffer.close()
+        images.append(bytes(buffer.data().data()))
+    return images

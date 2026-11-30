@@ -4,18 +4,30 @@
 
 from __future__ import annotations
 
+import contextlib
 from collections.abc import Sequence
 from typing import Final
 
-from PySide6.QtCore import QEasingCurve, QRectF, QSize, Qt, QUrl, QVariantAnimation
-from PySide6.QtGui import QColor, QKeyEvent, QMovie, QPainter, QPaintEvent, QPixmap, QResizeEvent
+from PySide6.QtCore import (
+    QEasingCurve,
+    QObject,
+    QRectF,
+    QRunnable,
+    QSize,
+    Qt,
+    QThreadPool,
+    QTimer,
+    QUrl,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import QColor, QKeyEvent, QPainter, QPaintEvent, QPixmap
 from PySide6.QtMultimedia import QAudioOutput, QMediaPlayer
 from PySide6.QtMultimediaWidgets import QVideoWidget
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
     QHBoxLayout,
-    QLabel,
     QSlider,
     QStackedLayout,
     QToolButton,
@@ -26,12 +38,14 @@ from PySide6.QtWidgets import (
 from yamori.domain.models import MediaKind
 from yamori.ui import icons, motion
 from yamori.ui.formatting import duration
-from yamori.ui.images import decode
+from yamori.ui.images import Frames, decode, decode_frames
 from yamori.ui.post_view import ViewerItem
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import PlainLabel
 
 _FULL_RES_LIMIT: Final = 4096
+_ANIMATION_MAX_SIDE: Final = 1280
+_ANIMATION_BUDGET: Final = 192 << 20
 _LOOP_FOREVER: Final = -1  # QMediaPlayer.Loops.Infinite
 
 
@@ -119,54 +133,107 @@ class _ImageStage(QWidget):
         painter.drawPixmap(frame, self._pixmap, QRectF(self._pixmap.rect()))
 
 
+class _FrameSignals(QObject):
+    done = Signal(int, object)  # request number, Frames | None
+
+
+class _FrameJob(QRunnable):
+    def __init__(self, number: int, item: ViewerItem, signals: _FrameSignals) -> None:
+        super().__init__()
+        self._number = number
+        self._path = item.path
+        self._signals = signals
+
+    def run(self) -> None:
+        frames = decode_frames(self._path, _ANIMATION_MAX_SIDE, _ANIMATION_BUDGET)
+        with contextlib.suppress(RuntimeError):  # the viewer was closed while decoding
+            self._signals.done.emit(self._number, frames)
+
+
 class _AnimationStage(QWidget):
-    """Plays animated images (X 'GIFs', stored as animated WebP) scaled to fit, looping."""
+    """Plays animated images (X 'GIFs', stored as animated WebP) scaled to fit, looping.
+
+    The parser process decodes every frame in the background; playback runs from memory.
+    """
 
     def __init__(self) -> None:
         super().__init__()
-        self._movie: QMovie | None = None
-        self._label = QLabel(self)
-        self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.addWidget(self._label)
+        self._frames: tuple[QPixmap, ...] = ()
+        self._delays: tuple[int, ...] = ()
+        self._index = 0
+        self._message = ""
+        self._request = 0
+        self._paused = False
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._advance)
+        self._signals = _FrameSignals(self)
+        self._signals.done.connect(self._on_decoded, Qt.ConnectionType.QueuedConnection)
 
     def play(self, item: ViewerItem) -> None:
         self.stop()
-        movie = QMovie(str(item.path))
-        movie.setCacheMode(QMovie.CacheMode.CacheAll)
-        if not movie.isValid():
-            self._label.setText("This animation could not be decoded.")
-            return
-        self._movie = movie
-        self._label.setMovie(movie)
-        movie.jumpToFrame(0)
-        self._native = movie.currentImage().size()
-        self._fit()
-        movie.start()
+        self._message = "Loading…"
+        QThreadPool.globalInstance().start(_FrameJob(self._request, item, self._signals))
+        self.update()
 
     def stop(self) -> None:
-        if self._movie is not None:
-            self._movie.stop()
-            self._label.clear()
-            self._movie.deleteLater()
-            self._movie = None
+        self._request += 1  # results of earlier requests are dropped
+        self._timer.stop()
+        self._frames, self._delays = (), ()
+        self._index = 0
+        self._paused = False
+        self._message = ""
+        self.update()
 
     def toggle(self) -> None:
-        if self._movie is not None:
-            self._movie.setPaused(self._movie.state() == QMovie.MovieState.Running)
-
-    def resizeEvent(self, event: QResizeEvent) -> None:
-        super().resizeEvent(event)
-        self._fit()
-
-    def _fit(self) -> None:
-        if self._movie is None or self._native.isEmpty():
+        if not self._frames:
             return
-        target = self._native.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
-        if target.width() > self._native.width() * 2:  # modest upscaling for tiny GIFs only
-            target = self._native * 2
-        self._movie.setScaledSize(target)
+        self._paused = not self._paused
+        if self._paused:
+            self._timer.stop()
+        else:
+            self._timer.start(self._delays[self._index])
+
+    def _on_decoded(self, request: int, frames: Frames | None) -> None:
+        if request != self._request:
+            return
+        if frames is None:
+            self._message = "This animation could not be decoded."
+            self.update()
+            return
+        self._message = ""
+        self._frames = tuple(QPixmap.fromImage(image) for image in frames.images)
+        self._delays = frames.delays
+        self._index = 0
+        if len(self._frames) > 1:
+            self._timer.start(self._delays[0])
+        self.update()
+
+    def _advance(self) -> None:
+        if not self._frames or self._paused:
+            return
+        self._index = (self._index + 1) % len(self._frames)
+        self._timer.start(self._delays[self._index])
+        self.update()
+
+    def paintEvent(self, _: QPaintEvent) -> None:
+        painter = QPainter(self)
+        if not self._frames:
+            if self._message:
+                painter.setPen(QColor(TOKENS.muted))
+                painter.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, self._message)
+            return
+        frame = self._frames[self._index]
+        native = frame.size()
+        target = native.scaled(self.size(), Qt.AspectRatioMode.KeepAspectRatio)
+        if target.width() > native.width() * 2:  # modest upscaling for tiny GIFs only
+            target = native * 2
+        x = (self.width() - target.width()) / 2
+        y = (self.height() - target.height()) / 2
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.drawPixmap(
+            QRectF(x, y, target.width(), target.height()), frame, QRectF(frame.rect())
+        )
 
 
 class _VideoStage(QWidget):

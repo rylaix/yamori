@@ -16,6 +16,7 @@ from typing import Any, Final
 from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from yamori.domain.models import Author, Engagement, MediaItem, MediaKind, Post, TextLink
+from yamori.isolation.contract import Parser, load_json
 from yamori.net.http import SafeHttpClient
 from yamori.providers.base import (
     MAX_QUOTE_DEPTH,
@@ -28,6 +29,7 @@ from yamori.providers.base import (
     full_size_avatar,
     https_only,
     kind_from_wire,
+    parse_post,
 )
 
 _ENDPOINT: Final = "https://api.fxtwitter.com/status/{post_id}"
@@ -102,8 +104,9 @@ class _Tweet(_Wire):
 
 
 class FxTwitterProvider:
-    def __init__(self, http: SafeHttpClient) -> None:
+    def __init__(self, http: SafeHttpClient, parser: Parser) -> None:
         self._http = http
+        self._parser = parser
 
     @property
     def name(self) -> str:
@@ -111,14 +114,21 @@ class FxTwitterProvider:
 
     def fetch(self, post_id: str, handle: str | None = None) -> FetchedPost:
         url = _ENDPOINT.format(post_id=post_id)
-        raw = call_api(lambda: self._http.get_json(url, allowed_hosts=_API_HOSTS))
-        if not isinstance(raw, dict):
-            raise ProviderError("empty response")
-        tweet = raw.get("tweet")
-        if raw.get("code") != 200 or not isinstance(tweet, dict):
-            raise PostUnavailableError(str(raw.get("message") or "not available"))
-        post = build_post(lambda: _to_post(tweet, depth=0))
+        body = call_api(lambda: self._http.get_bytes(url, allowed_hosts=_API_HOSTS))
+        post, raw = parse_post(self._parser, "fxtwitter", body)
         return FetchedPost(post=post, raw=raw, provider=self.name)
+
+
+def read_response(body: bytes) -> dict[str, Any]:
+    """Parse an API response into a post. Runs in a parser worker."""
+    raw = load_json(body)
+    if not isinstance(raw, dict):
+        raise ProviderError("empty response")
+    tweet = raw.get("tweet")
+    if raw.get("code") != 200 or not isinstance(tweet, dict):
+        raise PostUnavailableError(str(raw.get("message") or "not available"))
+    post = build_post(lambda: _to_post(tweet, depth=0))
+    return {"post": post.model_dump(mode="json"), "raw": raw}
 
 
 def _to_post(raw: Mapping[str, Any], depth: int) -> Post:

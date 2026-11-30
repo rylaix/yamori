@@ -2,10 +2,12 @@
 # Copyright (C) 2026 Rylaix
 from __future__ import annotations
 
+import json
 from typing import Any
 
 import pytest
 
+from tests.conftest import InProcessParser
 from yamori.net.http import HttpStatusError
 from yamori.services.updates import (
     RELEASES_PAGE,
@@ -25,11 +27,11 @@ class StubHttp:
         self.payload, self.error = payload, error
         self.hosts: set[str] = set()
 
-    def get_json(self, url: str, *, allowed_hosts: set[str], max_bytes: int) -> Any:
+    def get_bytes(self, url: str, *, allowed_hosts: set[str], max_bytes: int) -> bytes:
         self.hosts = allowed_hosts
         if self.error is not None:
             raise self.error
-        return self.payload
+        return json.dumps(self.payload).encode()
 
 
 @pytest.mark.parametrize(
@@ -72,9 +74,16 @@ def test_notes_keep_the_first_paragraph_as_plain_text() -> None:
 
 def test_checker_asks_only_github_and_treats_404_as_no_release() -> None:
     http = StubHttp(_release("v1.1.0"))
-    release = UpdateChecker(http, "1.0.0").check()
+    release = UpdateChecker(http, InProcessParser(), "1.0.0").check()
     assert release is not None
     assert http.hosts == {"api.github.com"}
-    assert UpdateChecker(StubHttp(error=HttpStatusError(404, "api.github.com"))).check() is None
+    assert (
+        UpdateChecker(
+            StubHttp(error=HttpStatusError(404, "api.github.com")), InProcessParser()
+        ).check()
+        is None
+    )
     with pytest.raises(HttpStatusError):
-        UpdateChecker(StubHttp(error=HttpStatusError(500, "api.github.com"))).check()
+        UpdateChecker(
+            StubHttp(error=HttpStatusError(500, "api.github.com")), InProcessParser()
+        ).check()

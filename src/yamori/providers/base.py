@@ -13,11 +13,13 @@ from typing import Any, Final, Protocol
 from pydantic import ValidationError
 
 from yamori.domain.models import MediaKind, Post
+from yamori.isolation.contract import IsolationError, Parser, TaskFailedError
 from yamori.net.http import HttpStatusError, NetworkError
 
 log = logging.getLogger(__name__)
 
 MAX_QUOTE_DEPTH: Final = 2
+PARSE_TIMEOUT_S: Final = 20.0
 _UNAVAILABLE_STATUSES: Final = frozenset({401, 403, 404, 410})
 
 
@@ -83,6 +85,39 @@ def call_api[T](request: Callable[[], T]) -> T:
         raise ProviderError(str(exc)) from exc
     except NetworkError as exc:
         raise ProviderError(str(exc)) from exc
+
+
+def parse_post(
+    parser: Parser, task: str, body: bytes, args: Mapping[str, Any] | None = None
+) -> tuple[Post, dict[str, Any]]:
+    """Have a parser worker read a provider response; check and return the post and raw data."""
+    meta = run_parser(parser, task, body, args)
+    raw = meta.get("raw")
+    if not isinstance(raw, dict):
+        raise ProviderError("The parser process returned no raw data")
+    return checked_post(meta.get("post")), raw
+
+
+def run_parser(
+    parser: Parser, task: str, body: bytes, args: Mapping[str, Any] | None = None
+) -> Mapping[str, Any]:
+    """Run `task` in a parser worker, translating its failures into provider semantics."""
+    try:
+        return parser.run(task, body, args=args, timeout=PARSE_TIMEOUT_S).meta
+    except TaskFailedError as exc:
+        if exc.kind == "unavailable":
+            raise PostUnavailableError(exc.message) from exc
+        raise ProviderError(exc.message) from exc
+    except IsolationError as exc:
+        raise ProviderError(str(exc)) from exc
+
+
+def checked_post(value: object) -> Post:
+    """A post from a parser worker, validated again by the strict domain model."""
+    try:
+        return Post.model_validate(value)
+    except ValidationError as exc:
+        raise ProviderError("The parser process returned an invalid post") from exc
 
 
 def build_post(factory: Callable[[], Post]) -> Post:
