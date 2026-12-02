@@ -18,11 +18,14 @@ from dataclasses import dataclass
 from typing import Final
 from urllib.parse import urlsplit
 
+from yamori.browser.policy import board_url
+
 PREFIX: Final = b"yamori-bridge "
 MAX_LINE: Final = 12 << 20
 MAX_PAGE: Final = 8 << 20
 MAX_PINS: Final = 10_000
 _MAX_URL: Final = 4_096
+_MAX_NAME: Final = 60
 _PIN_ID: Final = re.compile(r"^[1-9][0-9]{0,18}$")
 
 
@@ -51,6 +54,27 @@ class PinsMissing:
 
 
 @dataclass(frozen=True, slots=True)
+class FollowBoard:
+    """The user wants Yamori to keep this board in sync."""
+
+    url: str
+    name: str
+
+
+@dataclass(frozen=True, slots=True)
+class BoardScanned:
+    """The pins of a board, as the window found them when it scrolled through it."""
+
+    url: str
+    name: str
+    ids: tuple[str, ...]
+    hidden: int
+    complete: bool
+    """True if the window reached the end of the board, so pins not listed are gone."""
+    error: str = ""
+
+
+@dataclass(frozen=True, slots=True)
 class OpenLink:
     """A link to another site, which the window never opens itself."""
 
@@ -62,7 +86,7 @@ class SignedOut:
     """Cookies and cache were wiped; the window's folder can be deleted once it exits."""
 
 
-Message = PinsFound | PinPage | PinsMissing | OpenLink | SignedOut
+Message = PinsFound | PinPage | PinsMissing | FollowBoard | BoardScanned | OpenLink | SignedOut
 
 
 def encode(message: Message) -> bytes:
@@ -73,6 +97,18 @@ def encode(message: Message) -> bytes:
             body = {"type": "page", "pin": pin_id, "html": base64.b64encode(page).decode()}
         case PinsMissing(ids):
             body = {"type": "missing", "ids": list(ids)}
+        case FollowBoard(url, name):
+            body = {"type": "follow", "url": url, "name": name}
+        case BoardScanned(url, name, ids, hidden, complete, error):
+            body = {
+                "type": "board",
+                "url": url,
+                "name": name,
+                "ids": list(ids),
+                "hidden": hidden,
+                "complete": complete,
+                "error": error,
+            }
         case OpenLink(url):
             body = {"type": "open", "url": url}
         case SignedOut():
@@ -98,6 +134,11 @@ def decode(line: bytes) -> Message | None:
         case "missing":
             found = _pins(body.get("ids"), 0)
             return PinsMissing(found.ids) if found else None
+        case "follow":
+            url, name = _board(body.get("url")), _name(body.get("name"))
+            return FollowBoard(url, name) if url and name else None
+        case "board":
+            return _scanned(body)
         case "open":
             return _link(body.get("url"))
         case "signed-out":
@@ -106,6 +147,11 @@ def decode(line: bytes) -> Message | None:
 
 
 # -- commands from Yamori to the window ------------------------------------------------------
+
+
+def scan_command(url: str) -> bytes:
+    """Ask the window to scroll through a board and report its pins."""
+    return b"scan " + url.encode() + b"\n"
 
 
 def fetch_command(ids: tuple[str, ...] | list[str]) -> bytes:
@@ -120,6 +166,8 @@ def parse_command(line: bytes) -> tuple[str, tuple[str, ...]] | None:
         return None
     if words[0] in {"show", "quit"} and len(words) == 1:
         return words[0], ()
+    if words[0] == "scan" and len(words) == 2 and _board(words[1]):
+        return "scan", (words[1],)
     if words[0] == "fetch":
         ids = tuple(dict.fromkeys(w for w in words[1 : MAX_PINS + 1] if _PIN_ID.fullmatch(w)))
         return ("fetch", ids) if ids else None
@@ -132,6 +180,36 @@ def _pins(ids: object, hidden: object) -> PinsFound | None:
     valid = [pin for pin in ids if isinstance(pin, str) and _PIN_ID.fullmatch(pin)]
     count = hidden if isinstance(hidden, int) and not isinstance(hidden, bool) else 0
     return PinsFound(tuple(dict.fromkeys(valid)), max(0, min(count, MAX_PINS)))
+
+
+def _board(url: object) -> str | None:
+    if not isinstance(url, str) or len(url) > _MAX_URL:
+        return None
+    canonical = board_url(url)
+    return canonical if canonical == url else None
+
+
+def _name(name: object) -> str | None:
+    if not isinstance(name, str):
+        return None
+    clean = " ".join(name.split())[:_MAX_NAME]
+    return clean or None
+
+
+def _scanned(body: dict[str, object]) -> BoardScanned | None:
+    url = _board(body.get("url"))
+    found = _pins(body.get("ids"), body.get("hidden"))
+    error = body.get("error", "")
+    if url is None or found is None or not isinstance(error, str):
+        return None
+    return BoardScanned(
+        url=url,
+        name=_name(body.get("name")) or "",
+        ids=found.ids,
+        hidden=found.hidden,
+        complete=body.get("complete") is True,
+        error=" ".join(error.split())[:200],
+    )
 
 
 def _page(pin_id: object, html: object) -> PinPage | None:

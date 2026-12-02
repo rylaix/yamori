@@ -39,7 +39,14 @@ from PySide6.QtWidgets import (
 )
 
 from yamori.browser import bridge
-from yamori.browser.policy import HOME, Purpose, classify, is_pinterest_page, pin_on_page
+from yamori.browser.policy import (
+    HOME,
+    Purpose,
+    board_url,
+    classify,
+    is_pinterest_page,
+    pin_on_page,
+)
 from yamori.ui import icons
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import PlainLabel, button, expanding
@@ -82,6 +89,28 @@ _TAKE_PAGE: Final = (
     "(() => { const t = window.__yamoriPage; if (t === undefined) return 0;"
     " window.__yamoriPage = undefined; return t; })()"
 )
+_SCAN_VIEWPORT: Final = QSize(1280, 1600)
+_SCAN_SETTLE_MS: Final = 3000
+_SCAN_LIMIT_S: Final = 15 * 60
+# Like _COLLECT_STEP, for a board: only its own grid, plus the board's title.
+_SCAN_STEP: Final = r"""(() => {
+  const feed = document.querySelector('[data-test-id="board-feed"]')
+    || document.querySelector('[data-test-id="masonry-container"]') || document;
+  const ids = [];
+  for (const a of feed.querySelectorAll('[data-grid-item] a[href*="/pin/"]')) {
+    const m = /^\/pin\/([0-9]{1,19})\/?(?:[?#]|$)/.exec(a.getAttribute('href') || '');
+    if (m) ids.push(m[1]);
+  }
+  const hidden = feed.querySelectorAll('[data-test-id="gated-pin-rep"]').length;
+  const title = document.querySelector('[data-test-id="board-title"]');
+  const end = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
+  window.scrollBy(0, Math.round(window.innerHeight * 0.85));
+  return JSON.stringify({ids, hidden, end, board: !!title, title: title ? title.innerText : ''});
+})()"""
+_BOARD_TITLE: Final = r"""(() => {
+  const title = document.querySelector('[data-test-id="board-title"]');
+  return title ? title.innerText : '';
+})()"""
 _INTRO: Final = (
     "This is Pinterest's own site, loaded straight from Pinterest. When you sign in, your "
     "password and session stay between this window and Pinterest: Yamori never reads them, "
@@ -313,6 +342,118 @@ class _PageFetcher:
         QTimer.singleShot(_FETCH_GAP_MS, self._next)
 
 
+class _BoardScanner:
+    """Scrolls through boards for Yamori in a view that is never put on screen.
+
+    The view is shown as far as Chromium can tell, so the board loads more pins as it
+    scrolls, exactly as it would for the user, but nothing appears on the desktop.
+    """
+
+    def __init__(
+        self,
+        profile: QWebEngineProfile,
+        send: Callable[[bridge.Message], None],
+        say: Callable[[str], None],
+    ) -> None:
+        self._send = send
+        self._say = say
+        self._page = _Page(profile)
+        self._view = QWebEngineView()
+        self._view.setPage(self._page)
+        self._view.setAttribute(Qt.WidgetAttribute.WA_DontShowOnScreen, True)
+        self._view.resize(_SCAN_VIEWPORT)
+        self._queue: dict[str, None] = {}
+        self._url: str | None = None
+        self._ids: dict[str, None] = {}
+        self._hidden = 0
+        self._still = 0
+        self._name = ""
+        self._board = False
+        self._started = 0.0
+        self._timer = QTimer()
+        self._timer.setInterval(_COLLECT_EVERY_MS)
+        self._timer.timeout.connect(self._step)
+        self._page.loadFinished.connect(self._loaded)
+
+    def add(self, url: str) -> None:
+        if url != self._url:
+            self._queue.setdefault(url, None)
+        self._next()
+
+    def _next(self) -> None:
+        if self._url is not None or not self._queue:
+            return
+        self._url = next(iter(self._queue))
+        del self._queue[self._url]
+        self._ids.clear()
+        self._hidden = self._still = 0
+        self._name, self._board = "", False
+        self._started = time.monotonic()
+        self._view.show()
+        self._say("Checking a followed board for Yamori…")
+        self._page.load(QUrl(self._url))
+
+    def _loaded(self, ok: bool) -> None:
+        if self._url is None or self._timer.isActive():
+            return
+        if not ok:
+            self._finish(complete=False, error="The board did not load")
+            return
+        QTimer.singleShot(_SCAN_SETTLE_MS, self._timer.start)
+
+    def _step(self) -> None:
+        if self._url is None:
+            self._timer.stop()
+            return
+        if time.monotonic() - self._started > _SCAN_LIMIT_S:
+            self._finish(complete=False, error="The board took too long to load")
+            return
+        self._page.runJavaScript(_SCAN_STEP, _WORLD, self._stepped)
+
+    def _stepped(self, result: object) -> None:
+        if self._url is None or not isinstance(result, str):
+            return
+        try:
+            step = json.loads(result)
+        except ValueError:
+            return
+        before = len(self._ids)
+        for pin_id in step.get("ids", []):
+            if isinstance(pin_id, str) and len(self._ids) < bridge.MAX_PINS:
+                self._ids.setdefault(pin_id, None)
+        if isinstance(step.get("hidden"), int):
+            self._hidden = max(self._hidden, step["hidden"])
+        if step.get("board"):
+            self._board = True
+            self._name = str(step.get("title") or self._name)
+        self._still = 0 if len(self._ids) > before else self._still + 1
+        if len(self._ids) >= bridge.MAX_PINS:
+            self._finish(complete=False, error="The board has too many pins to check fully")
+        elif step.get("end") and self._still >= _COLLECT_PATIENCE:
+            if not self._board:
+                self._finish(complete=False, error="Pinterest did not show this board")
+            elif self._hidden and not self._ids:
+                self._finish(
+                    complete=False, error="Pinterest only shows this board to signed-in visitors"
+                )
+            else:
+                self._finish(complete=True, error="")
+
+    def _finish(self, *, complete: bool, error: str) -> None:
+        self._timer.stop()
+        url, self._url = self._url, None
+        if url is not None:
+            self._send(
+                bridge.BoardScanned(
+                    url, self._name, tuple(self._ids), self._hidden, complete, error
+                )
+            )
+        self._view.hide()
+        self._page.load(QUrl("about:blank"))
+        self._say("")
+        QTimer.singleShot(_FETCH_GAP_MS, self._next)
+
+
 def fetch_page(page: QWebEnginePage, pin_id: str, done: Callable[[bytes], None]) -> None:
     """Fetch a pin's page with the session of `page`; `done` gets b"" if that failed."""
     page.runJavaScript(_FETCH_PAGE % pin_id, _WORLD)
@@ -361,6 +502,7 @@ class PinterestWindow(QMainWindow):
 
         self.setCentralWidget(self._build())
         self._fetcher = _PageFetcher(self._profile, send, self._fetch_progress)
+        self._scanner = _BoardScanner(self._profile, send, self._fetch_progress_text)
         self._page.urlChanged.connect(self._on_url)
         self._guard.changed.connect(self._update_counts)
         self._page.load(QUrl(HOME))
@@ -397,6 +539,14 @@ class PinterestWindow(QMainWindow):
         )
         self._save_all.clicked.connect(self._toggle_collect)
         bar.addWidget(self._save_all)
+        self._follow = button(
+            "Follow board",
+            "folder_plus",
+            "ghost",
+            "Keep this board in sync\nin a folder of its own",
+        )
+        self._follow.clicked.connect(self._follow_board)
+        bar.addWidget(self._follow)
         layout.addLayout(bar)
 
         intro = QFrame()
@@ -447,6 +597,7 @@ class PinterestWindow(QMainWindow):
         text = url.toString()
         self._save_pin.setEnabled(pin_on_page(text) is not None)
         self._save_all.setEnabled(is_pinterest_page(text) and pin_on_page(text) is None)
+        self._follow.setEnabled(board_url(text) is not None)
         if self._collect_timer.isActive():
             self._stop_collect("Stopped: the page changed.")
 
@@ -489,6 +640,31 @@ class PinterestWindow(QMainWindow):
     def fetch_for_yamori(self, ids: tuple[str, ...]) -> None:
         """Yamori asks for these pins' pages; they are fetched one by one in the background."""
         self._fetcher.add(ids)
+
+    def scan_for_yamori(self, url: str) -> None:
+        """Yamori asks for the pins of a followed board."""
+        self._scanner.add(url)
+
+    def _fetch_progress_text(self, text: str) -> None:
+        self._fetching.setText(text)
+
+    def _follow_board(self) -> None:
+        url = board_url(self._page.url().toString())
+        if url is None:
+            return
+
+        def named(title: object) -> None:
+            name = " ".join(str(title or "").split())
+            if not name:
+                self._say("This page does not look like a board.")
+                return
+            self._send(bridge.FollowBoard(url, name[:60]))
+            self._say(
+                f"Following “{name}”. Yamori saves its pins into a folder of the same name "
+                "and checks it for new pins every few hours."
+            )
+
+        self._page.runJavaScript(_BOARD_TITLE, _WORLD, named)
 
     def _fetch_progress(self, done: int, total: int) -> None:
         text = f"Downloading pin details for Yamori: {done} of {total}" if total else ""

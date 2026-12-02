@@ -47,6 +47,7 @@ from yamori.services.updates import Release, UpdateChecker
 from yamori.sources.telegram_export import DiscoveredLink, ExportFormatError, load_saved_messages
 from yamori.storage.repository import FolderNameError, LinkState
 from yamori.ui import icons, motion
+from yamori.ui.boards import BoardsDialog
 from yamori.ui.dialogs import PasteLinksDialog
 from yamori.ui.external import ExternalOpener
 from yamori.ui.formatting import file_size
@@ -68,6 +69,8 @@ _EXPORT_SUFFIXES: Final = frozenset({".json", ".html", ".htm"})
 _REFRESH_DEBOUNCE_MS: Final = 120
 _UPDATE_INTERVAL_MS: Final = 24 * 60 * 60 * 1000
 _FIRST_UPDATE_CHECK_MS: Final = 5000
+_BOARD_SYNC_MS: Final = 3 * 60 * 60 * 1000
+_FIRST_BOARD_SYNC_MS: Final = 60_000
 
 
 def _upgrade_one(archiver: Archiver, archived: ArchivedPost) -> str | None:
@@ -99,6 +102,11 @@ class MainWindow(QMainWindow):
         self._update_timer.timeout.connect(self._check_updates)
         self._pinterest = PinterestWindow(services.context.paths.runtime / "pinterest", self)
         self._awaiting: set[str] = set()  # pins whose page the Pinterest window is fetching
+        self._checking: set[str] = set()  # followed boards the window is scrolling through
+        self._boards_dialog: BoardsDialog | None = None
+        self._board_timer = QTimer(self)
+        self._board_timer.setInterval(_BOARD_SYNC_MS)
+        self._board_timer.timeout.connect(self._check_boards)
 
         self.setWindowTitle("Yamori")
         self.setWindowIcon(QIcon(icons.brand(128)))
@@ -119,6 +127,9 @@ class MainWindow(QMainWindow):
         if services.settings.auto_archive:
             QTimer.singleShot(400, self._archive_pending)
         QTimer.singleShot(1200, self._upgrade_legacy_gifs)
+        if pinterest_available():
+            QTimer.singleShot(_FIRST_BOARD_SYNC_MS, self._check_boards)
+            self._board_timer.start()
         if services.settings.check_updates:
             QTimer.singleShot(_FIRST_UPDATE_CHECK_MS, self._check_updates)
             self._update_timer.start()
@@ -246,6 +257,9 @@ class MainWindow(QMainWindow):
         self._pinterest.pins_found.connect(self._on_pins_found)
         self._pinterest.page_received.connect(self._on_pin_page)
         self._pinterest.pins_missing.connect(self._on_pins_missing)
+        self._pinterest.follow_requested.connect(self._on_follow_board)
+        self._pinterest.board_checked.connect(self._on_board_checked)
+        self._queue_page.boards_requested.connect(self._show_boards)
         self._pinterest.stopped.connect(self._on_pinterest_stopped)
         self._pinterest.open_requested.connect(self._open_link)
         self._pinterest.signed_out.connect(
@@ -402,7 +416,98 @@ class MainWindow(QMainWindow):
         self._awaiting.difference_update(keys)
         self._queue.submit(pin_link(key[1:]) for key in keys)  # try the public page instead
 
+    # -- followed boards ---------------------------------------------------------------------
+
+    def _check_boards(self) -> None:
+        boards = self._services.repository.boards()
+        if not boards or not pinterest_available():
+            return
+        if not self._pinterest.has_session:
+            for board in boards:
+                self._services.repository.record_board_error(
+                    board.id, "Sign in in the Pinterest window to sync this board"
+                )
+            self._refresh_boards()
+            return
+        for board in boards:
+            if board.url not in self._checking:
+                self._checking.add(board.url)
+                self._pinterest.scan(board.url)
+        self._refresh_boards()
+
+    def _on_follow_board(self, message: bridge.FollowBoard) -> None:
+        repository = self._services.repository
+        try:
+            board = repository.follow_board(message.url, message.name)
+        except FolderNameError as exc:
+            self._toast.show_message(str(exc), ToastKind.ERROR)
+            return
+        self._library.set_folders(repository.folders())
+        self._toast.show_message(
+            f"Following “{board.name}”. Its pins go into the folder of the same name.",
+            ToastKind.SUCCESS,
+        )
+        self._checking.add(board.url)
+        self._pinterest.scan(board.url)
+        self._refresh_boards()
+
+    def _on_board_checked(self, message: bridge.BoardScanned) -> None:
+        self._checking.discard(message.url)
+        repository = self._services.repository
+        board = next((b for b in repository.boards() if b.url == message.url), None)
+        if board is None:  # unfollowed meanwhile
+            return
+        if message.error and not message.ids:
+            repository.record_board_error(board.id, message.error)
+            self._refresh_boards()
+            return
+        keys = [f"p{pin_id}" for pin_id in message.ids]
+        new = repository.record_board_check(
+            board.id, keys, complete=message.complete and not message.error, name=message.name
+        )
+        if message.error:
+            repository.record_board_error(board.id, message.error)
+        if board.folder_id is not None:
+            repository.add_to_folder(board.folder_id, keys)  # pins already in the library
+            self._library.apply_entries(repository.entries(keys))
+        if new:
+            links = [pin_link(key[1:]) for key in new]
+            added = {link.post_id for link in repository.enqueue(links, "board")}
+            retry = added | set(repository.revive(key for key in new if key not in added))
+            self._submit([link for link in links if link.post_id in retry])
+            self._refresh_queue()
+            if retry and board.checked_at is not None:
+                self._toast.show_message(
+                    f"{len(retry)} new pin{'s' * (len(retry) != 1)} on “{board.name}”.",
+                    ToastKind.SUCCESS,
+                )
+        self._refresh_boards()
+
+    def _show_boards(self) -> None:
+        if self._boards_dialog is None:
+            dialog = BoardsDialog(self)
+            dialog.check_requested.connect(self._check_boards)
+            dialog.unfollow_requested.connect(self._unfollow_board)
+            dialog.open_requested.connect(self._pinterest.show)
+            self._boards_dialog = dialog
+        self._refresh_boards()
+        self._boards_dialog.show()
+        self._boards_dialog.raise_()
+
+    def _unfollow_board(self, board_id: int) -> None:
+        self._services.repository.unfollow_board(board_id)
+        self._refresh_boards()
+
+    def _refresh_boards(self) -> None:
+        if self._boards_dialog is not None:
+            self._boards_dialog.set_boards(
+                self._services.repository.boards(), checking=bool(self._checking)
+            )
+
     def _on_pinterest_stopped(self) -> None:
+        if self._checking:
+            self._checking.clear()
+            self._refresh_boards()
         if self._awaiting:
             keys = sorted(self._awaiting)
             self._awaiting.clear()
@@ -455,7 +560,10 @@ class MainWindow(QMainWindow):
     def _on_outcome(self, outcome: ArchiveOutcome) -> None:
         if outcome.archived is not None:
             key = outcome.archived.id  # differs from the link for pin.it short links
-            self._library.apply_entries(self._services.repository.entries([key]))
+            repository = self._services.repository
+            for folder_id in repository.board_folders(key):
+                repository.add_to_folder(folder_id, [key])
+            self._library.apply_entries(repository.entries([key]))
         self._refresh_timer.start()
 
     def _on_drained(self) -> None:

@@ -85,6 +85,32 @@ def is_pinterest_page(url: str) -> bool:
 
 
 _PIN_PATH: Final = re.compile(r"^/pin/([0-9]{1,19})/?$")
+_BOARD_PATH: Final = re.compile(
+    r"^/(?P<user>[A-Za-z0-9_]{1,30})/(?P<board>[A-Za-z0-9_%.-]{1,200})"
+    r"(?:/(?P<section>[A-Za-z0-9_%.-]{1,200}))?/?$"
+)
+# First path parts that are Pinterest pages, not usernames.
+_NOT_USERS: Final = frozenset(
+    {
+        "pin", "search", "ideas", "today", "settings", "business", "resource", "explore",
+        "videos", "categories", "topics", "news_hub", "homefeed", "login", "signup", "logout",
+        "password", "about", "_", "_tools", "notifications", "messages", "shopping", "edit",
+    }
+)  # fmt: skip
+_NOT_BOARDS: Final = frozenset({"_saved", "_created", "_profile", "pins", "boards", "_tools"})
+
+
+def board_url(url: str) -> str | None:
+    """The canonical address of the board (or board section) `url` points to, if any."""
+    if not is_pinterest_page(url):
+        return None
+    match = _BOARD_PATH.match(urlsplit(url).path)
+    if match is None or match["user"].lower() in _NOT_USERS:
+        return None
+    parts = [match["user"], match["board"], match["section"]]
+    if parts[1].lower() in _NOT_BOARDS or (parts[2] or "").startswith("_"):
+        return None
+    return f"{HOME}{'/'.join(p for p in parts if p)}/"
 
 
 def pin_on_page(url: str) -> str | None:

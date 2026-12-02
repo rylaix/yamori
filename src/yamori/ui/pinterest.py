@@ -42,6 +42,8 @@ class PinterestWindow(QObject):
     pins_found = Signal(object)  # bridge.PinsFound
     page_received = Signal(object)  # bridge.PinPage
     pins_missing = Signal(object)  # bridge.PinsMissing
+    follow_requested = Signal(object)  # bridge.FollowBoard
+    board_checked = Signal(object)  # bridge.BoardScanned
     stopped = Signal()
     open_requested = Signal(str)
     signed_out = Signal()
@@ -76,6 +78,12 @@ class PinterestWindow(QObject):
             self._start(background=True)
         for start in range(0, len(ids), _FETCH_BATCH):
             self._write(bridge.fetch_command(ids[start : start + _FETCH_BATCH]))
+
+    def scan(self, url: str) -> None:
+        """Have the window scroll through a board, starting it hidden if needed."""
+        if self._process is None:
+            self._start(background=True)
+        self._write(bridge.scan_command(url))
 
     def _write(self, data: bytes) -> None:
         process = self._process
@@ -138,6 +146,10 @@ class PinterestWindow(QObject):
                 self.page_received.emit(message)
             case bridge.PinsMissing():
                 self.pins_missing.emit(message)
+            case bridge.FollowBoard():
+                self.follow_requested.emit(message)
+            case bridge.BoardScanned():
+                self.board_checked.emit(message)
             case bridge.OpenLink(url):
                 self.open_requested.emit(url)
             case bridge.SignedOut():

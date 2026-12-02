@@ -8,7 +8,7 @@ import json
 import pytest
 
 from yamori.browser import bridge
-from yamori.browser.policy import Purpose, classify, pin_on_page
+from yamori.browser.policy import Purpose, board_url, classify, pin_on_page
 
 
 @pytest.mark.parametrize(
@@ -62,6 +62,8 @@ def test_finds_the_pin_of_a_pin_page() -> None:
         bridge.PinsFound(("1", "20"), 3),
         bridge.PinPage("20", b"<html>pin</html>"),
         bridge.PinsMissing(("20", "21")),
+        bridge.FollowBoard("https://www.pinterest.com/someone/art-refs/", "Art refs"),
+        bridge.BoardScanned("https://www.pinterest.com/someone/art-refs/", "Art", ("1",), 0, True),
         bridge.OpenLink("https://example.com/a?b=c"),
         bridge.SignedOut(),
     ],
@@ -109,3 +111,45 @@ def test_commands_to_the_window() -> None:
     assert bridge.parse_command(b"fetch 7 ../x 7") == ("fetch", ("7",))
     assert bridge.parse_command(b"show now") is None
     assert bridge.parse_command(b"eval alert(1)") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "board"),
+    [
+        (
+            "https://www.pinterest.com/someone/art-refs/",
+            "https://www.pinterest.com/someone/art-refs/",
+        ),
+        (
+            "https://de.pinterest.com/someone/art-refs",
+            "https://www.pinterest.com/someone/art-refs/",
+        ),
+        (
+            "https://www.pinterest.com/someone/art-refs/poses/",
+            "https://www.pinterest.com/someone/art-refs/poses/",
+        ),
+        ("https://www.pinterest.com/someone/", None),
+        ("https://www.pinterest.com/someone/_saved/", None),
+        ("https://www.pinterest.com/someone/art-refs/_tools/more-ideas/", None),
+        ("https://www.pinterest.com/pin/20/", None),
+        ("https://www.pinterest.com/search/pins/", None),
+        ("https://example.com/someone/art-refs/", None),
+    ],
+)
+def test_board_addresses(url: str, board: str | None) -> None:
+    assert board_url(url) == board
+
+
+def test_board_messages_need_a_canonical_board() -> None:
+    def scanned(url: str) -> bytes:
+        return _line({"type": "board", "url": url, "ids": ["1"], "hidden": 0, "complete": True})
+
+    assert bridge.decode(scanned("https://www.pinterest.com/a/b/")) is not None
+    assert bridge.decode(scanned("https://de.pinterest.com/a/b/")) is None
+    assert bridge.decode(scanned("https://example.com/a/b/")) is None
+    assert bridge.decode(_line({"type": "follow", "url": "https://www.pinterest.com/a/b/"})) is None
+    assert bridge.parse_command(bridge.scan_command("https://www.pinterest.com/a/b/")) == (
+        "scan",
+        ("https://www.pinterest.com/a/b/",),
+    )
+    assert bridge.parse_command(b"scan https://example.com/a/b/") is None

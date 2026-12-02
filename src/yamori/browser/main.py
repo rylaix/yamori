@@ -83,6 +83,8 @@ def main(storage: str, background: bool = False) -> int:
                     app.quit()
                 case ("fetch", ids):
                     window.fetch_for_yamori(ids)
+                case ("scan", (url,)):
+                    window.scan_for_yamori(url)
         if len(pending) > 1 << 20:
             pending.clear()
 

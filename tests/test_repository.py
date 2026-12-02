@@ -138,3 +138,35 @@ def test_revive_brings_back_failed_and_only_on_request_deleted(tmp_path: Path) -
     assert repo.revive(["1", "2", "3", "4"]) == ["1", "2"]
     assert repo.revive(["3", "4"], deleted=True) == ["3"]
     assert {link.post_id for link in repo.links_in(LinkState.PENDING)} == {"1", "2", "3"}
+
+
+def test_followed_boards_track_new_and_removed_pins(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "db.sqlite3")
+    existing = repo.create_folder("Art refs")
+    board = repo.follow_board("https://www.pinterest.com/a/art-refs/", "Art refs")
+    assert board.folder_id == existing.id  # a folder with that name is reused
+    assert repo.follow_board(board.url, "Art refs").id == board.id
+
+    assert repo.record_board_check(board.id, ["p1", "p2", "p3"], complete=True) == [
+        "p1",
+        "p2",
+        "p3",
+    ]
+    # A partial check finds a new pin but cannot tell that the others are gone.
+    assert repo.record_board_check(board.id, ["p4"], complete=False) == ["p4"]
+    assert repo.boards()[0].removed == 0
+    # A complete check without p2 and p3 marks them removed; nothing is deleted.
+    assert repo.record_board_check(board.id, ["p1", "p4"], complete=True) == []
+    (state,) = repo.boards()
+    assert (state.pins, state.removed, state.error) == (4, 2, None)
+    assert repo.removed_from_boards("p2") == ["Art refs"]
+    # A pin that comes back is no longer removed.
+    repo.record_board_check(board.id, ["p1", "p2", "p4"], complete=True)
+    assert repo.boards()[0].removed == 1
+    assert repo.board_folders("p2") == [existing.id]
+
+    repo.record_board_error(board.id, "signed out")
+    assert repo.boards()[0].error == "signed out"
+    repo.unfollow_board(board.id)
+    assert repo.boards() == []
+    assert [f.name for f in repo.folders()] == ["Art refs"]
