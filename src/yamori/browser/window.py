@@ -176,8 +176,23 @@ _SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
       clearTimeout(fade);
       fade = setTimeout(() => { if (!hovering) host.style.opacity = ''; refresh(); }, 1600);
     });
+    // Sit at the left edge of the picture, halfway down, wherever it is inside the card.
+    const place = () => {
+      let media = null;
+      let area = 0;
+      for (const el of card.querySelectorAll('img, video')) {
+        const box = el.getBoundingClientRect();
+        if (box.width * box.height > area) { area = box.width * box.height; media = el; }
+      }
+      if (!media) return;
+      const box = media.getBoundingClientRect();
+      const frame = card.getBoundingClientRect();
+      host.style.top = (box.top - frame.top + box.height / 2) + 'px';
+      host.style.left = (box.left - frame.left + 12) + 'px';
+    };
     const show = () => {
       hovering = true;
+      place();
       if (!button.classList.contains('saved')) refresh();
       host.style.opacity = '1';
     };
@@ -191,6 +206,7 @@ _SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
     if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
     card.appendChild(host);
     refresh();
+    place();
   };
   let pending = false;
   const scan = () => {
@@ -920,7 +936,8 @@ def _profile(storage: Path, guard: _Guard, parent: QWidget) -> QWebEngineProfile
 def _button_style() -> str:
     t = TOKENS
     return (
-        ":host{all:initial;position:absolute;left:12px;bottom:12px;z-index:2147483000;"
+        ":host{all:initial;position:absolute;left:12px;top:50%;transform:translateY(-50%);"
+        "z-index:2147483000;"
         "opacity:0;transition:opacity .16s ease;pointer-events:auto}"
         f"button{{font:600 13px/1 {skin.FONT_STACK};letter-spacing:.01em;border:0;"
         "border-radius:999px;padding:9px 14px;cursor:pointer;"
