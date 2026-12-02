@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yamori"
-version = "1.0.0"
-description = "Portable, sandboxed archiver for the posts you saved (X today, Pinterest next)."
+version = "1.1.0"
+description = "Portable, sandboxed archiver for the X posts and Pinterest pins you saved."
 readme = "README.md"
 requires-python = ">=3.12"
 license = { text = "GPL-3.0-only" }
