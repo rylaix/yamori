@@ -1,0 +1,521 @@
+# SPDX-License-Identifier: GPL-3.0-only
+# Copyright (C) 2026 Rylaix
+"""The Pinterest window. Runs only in the browser process, never in the main app."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Final
+
+from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QCloseEvent
+from PySide6.QtWebEngineCore import (
+    QWebEngineDownloadRequest,
+    QWebEnginePage,
+    QWebEngineProfile,
+    QWebEngineScript,
+    QWebEngineSettings,
+    QWebEngineUrlRequestInfo,
+    QWebEngineUrlRequestInterceptor,
+)
+from PySide6.QtWebEngineWidgets import QWebEngineView
+from PySide6.QtWidgets import (
+    QDialog,
+    QFrame,
+    QHBoxLayout,
+    QHeaderView,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QTableWidget,
+    QTableWidgetItem,
+    QVBoxLayout,
+    QWidget,
+)
+
+from yamori.browser import bridge
+from yamori.browser.policy import HOME, Purpose, classify, is_pinterest_page, pin_on_page
+from yamori.ui import icons
+from yamori.ui.theme import TOKENS
+from yamori.ui.widgets import PlainLabel, button, expanding
+
+_WORLD: Final = QWebEngineScript.ScriptWorldId.ApplicationWorld
+"""Yamori's scripts run in their own JavaScript world: the page's scripts cannot see them."""
+_COLLECT_EVERY_MS: Final = 700
+_COLLECT_PATIENCE: Final = 5
+_PAGE_WAIT_MS: Final = 20_000
+_QT_TOKEN: Final = re.compile(r" ?QtWebEngine/[0-9.]+")
+
+# Reads the pin links in the page's grid, then scrolls on. Pinterest's grid only keeps the
+# rows near the screen, so the links are gathered at every step rather than at the end.
+_COLLECT_STEP: Final = r"""(() => {
+  const ids = [];
+  for (const a of document.querySelectorAll('[data-grid-item] a[href*="/pin/"]')) {
+    const m = /^\/pin\/([0-9]{1,19})\/?(?:[?#]|$)/.exec(a.getAttribute('href') || '');
+    if (m) ids.push(m[1]);
+  }
+  const hidden = document.querySelectorAll('[data-test-id="gated-pin-rep"]').length;
+  const end = window.scrollY + window.innerHeight >= document.documentElement.scrollHeight - 4;
+  window.scrollBy(0, Math.round(window.innerHeight * 0.85));
+  return JSON.stringify({ids, hidden, end});
+})()"""
+# Fetches the pin's page again with this window's session: a same-site request, as when the
+# page reloads. The text is kept in Yamori's script world until it is picked up.
+_FETCH_PAGE: Final = r"""(() => {
+  window.__yamoriPage = undefined;
+  fetch('/pin/%s/', {credentials: 'same-origin'})
+    .then(r => r.ok ? r.text() : '')
+    .then(t => { window.__yamoriPage = t; }, () => { window.__yamoriPage = ''; });
+  return true;
+})()"""
+# Answers 0 while the request runs; afterwards the page text, or "" if it failed.
+_TAKE_PAGE: Final = (
+    "(() => { const t = window.__yamoriPage; if (t === undefined) return 0;"
+    " window.__yamoriPage = undefined; return t; })()"
+)
+_INTRO: Final = (
+    "This is Pinterest's own site, loaded straight from Pinterest. When you sign in, your "
+    "password and session stay between this window and Pinterest: Yamori never reads them, "
+    "and nothing is sent anywhere else. Yamori only gets the pins you choose to save."
+)
+
+
+@dataclass
+class _HostStats:
+    purpose: Purpose | None
+    allowed: int = 0
+    blocked: int = 0
+    last: float = field(default_factory=time.time)
+
+
+class _Guard(QWebEngineUrlRequestInterceptor):
+    """Blocks every request outside the policy and counts what each host was used for."""
+
+    changed = Signal()
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hosts: dict[str, _HostStats] = {}
+
+    def interceptRequest(self, info: QWebEngineUrlRequestInfo) -> None:
+        url = info.requestUrl()
+        purpose = classify(url.toString())
+        host = url.host() or url.scheme()
+        stats = self.hosts.setdefault(host, _HostStats(purpose))
+        stats.last = time.time()
+        if purpose is None:
+            info.block(True)
+            stats.blocked += 1
+        else:
+            stats.allowed += 1
+        self.changed.emit()
+
+    def totals(self) -> tuple[int, int]:
+        return (
+            sum(s.allowed for s in self.hosts.values()),
+            sum(s.blocked for s in self.hosts.values()),
+        )
+
+
+class _Page(QWebEnginePage):
+    """A page that stays on the allowed sites and hands every other link to Yamori."""
+
+    external_link = Signal(str)
+    popup_requested = Signal(object)
+
+    def __init__(self, profile: QWebEngineProfile, parent: QWidget | None = None) -> None:
+        super().__init__(profile, parent)
+        self.permissionRequested.connect(lambda permission: permission.deny())
+        self.fullScreenRequested.connect(lambda request: request.reject())
+
+    def acceptNavigationRequest(
+        self, url: QUrl | str, kind: QWebEnginePage.NavigationType, is_main_frame: bool
+    ) -> bool:
+        target = url.toString() if isinstance(url, QUrl) else url
+        if classify(target) is not None:
+            return True
+        if is_main_frame and kind == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
+            self.external_link.emit(target)
+        return False
+
+    def createWindow(self, kind: QWebEnginePage.WebWindowType) -> QWebEnginePage:
+        # Sign-in with Google, Apple or Facebook opens a small window of its own.
+        popup = _Page(self.profile())
+        popup.external_link.connect(self.external_link)
+        self.popup_requested.emit(popup)
+        return popup
+
+
+class _AddressBar(QFrame):
+    """Always shows which site the page is on and why the window may load it."""
+
+    navigate = Signal(str)
+
+    def __init__(self, editable: bool) -> None:
+        super().__init__()
+        self.setObjectName("Card")
+        row = QHBoxLayout(self)
+        row.setContentsMargins(10, 4, 10, 4)
+        row.setSpacing(8)
+        self._lock = PlainLabel("", "chip")
+        row.addWidget(self._lock)
+        self._field = QLineEdit()
+        self._field.setReadOnly(not editable)
+        self._field.setFrame(False)
+        self._field.returnPressed.connect(self._submit)
+        row.addWidget(self._field, 1)
+
+    def show_url(self, url: QUrl) -> None:
+        text = url.toString()
+        purpose = classify(text)
+        self._lock.setText(f"🔒 {purpose}" if purpose else "Blocked site")
+        self._lock.setToolTip(f"Connected to {url.host()} over HTTPS" if purpose else "")
+        self._field.setText(text)
+        self._field.setCursorPosition(0)
+
+    def _submit(self) -> None:
+        text = self._field.text().strip()
+        if not text.startswith("https://"):
+            text = f"https://{text}"
+        self.navigate.emit(text)
+
+
+class _Popup(QDialog):
+    def __init__(self, page: _Page, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Sign in")
+        self.resize(520, 680)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(8, 8, 8, 8)
+        address = _AddressBar(editable=False)
+        layout.addWidget(address)
+        view = QWebEngineView()
+        view.setPage(page)
+        layout.addWidget(view, 1)
+        page.urlChanged.connect(address.show_url)
+        page.windowCloseRequested.connect(self.close)
+        self.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+
+
+class NetworkLog(QDialog):
+    """Every site the window connected to or was stopped from reaching."""
+
+    def __init__(self, guard: _Guard, parent: QWidget) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Connections of the Pinterest window")
+        self.resize(640, 460)
+        self._guard = guard
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(18, 16, 18, 16)
+        layout.addWidget(
+            PlainLabel(
+                "Every site this window talked to since it opened. Anything not needed for "
+                "Pinterest or for signing in is blocked before it leaves your computer.",
+                "muted",
+            )
+        )
+        self._table = QTableWidget(0, 4)
+        self._table.setHorizontalHeaderLabels(("Site", "Used for", "Requests", "Blocked"))
+        self._table.verticalHeader().hide()
+        self._table.setEditTriggers(QTableWidget.EditTrigger.NoEditTriggers)
+        header = self._table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        layout.addWidget(self._table, 1)
+        guard.changed.connect(self._refresh_soon)
+        self._timer = QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.setInterval(300)
+        self._timer.timeout.connect(self._refresh)
+        self._refresh()
+
+    def _refresh_soon(self) -> None:
+        if not self._timer.isActive():
+            self._timer.start()
+
+    def _refresh(self) -> None:
+        rows = sorted(self._guard.hosts.items(), key=lambda item: -item[1].last)
+        self._table.setRowCount(len(rows))
+        for row, (host, stats) in enumerate(rows):
+            cells = (
+                host,
+                str(stats.purpose) if stats.purpose else "Not allowed",
+                str(stats.allowed),
+                str(stats.blocked) if stats.blocked else "",
+            )
+            for column, text in enumerate(cells):
+                self._table.setItem(row, column, QTableWidgetItem(text))
+
+
+class PinterestWindow(QMainWindow):
+    def __init__(self, storage: Path, send: Callable[[bridge.Message], None]) -> None:
+        super().__init__()
+        self._send = send
+        self._closing_for_wipe = False
+        self.setWindowTitle("Pinterest · Yamori")
+        self.setWindowIcon(icons.icon("logo", TOKENS.accent))
+        self.resize(1180, 860)
+
+        self._guard = _Guard()
+        self._profile = _profile(storage, self._guard, self)
+        self._page = _Page(self._profile, self)
+        self._page.external_link.connect(lambda url: self._send(bridge.OpenLink(url)))
+        self._page.popup_requested.connect(self._show_popup)
+        self._view = QWebEngineView()
+        self._view.setPage(self._page)
+        self._log: NetworkLog | None = None
+
+        self._collect_timer = QTimer(self)
+        self._collect_timer.setInterval(_COLLECT_EVERY_MS)
+        self._collect_timer.timeout.connect(self._collect)
+        self._collected: dict[str, None] = {}
+        self._hidden = 0
+        self._still = 0
+
+        self.setCentralWidget(self._build())
+        self._page.urlChanged.connect(self._on_url)
+        self._guard.changed.connect(self._update_counts)
+        self._page.load(QUrl(HOME))
+
+    # -- layout ------------------------------------------------------------------------------
+
+    def _build(self) -> QWidget:
+        root = QWidget()
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(10, 10, 10, 0)
+        layout.setSpacing(8)
+
+        bar = QHBoxLayout()
+        bar.setSpacing(6)
+        back = button("", "chevron_left", "ghost", "Back")
+        back.clicked.connect(self._view.back)
+        forward = button("", "chevron_right", "ghost", "Forward")
+        forward.clicked.connect(self._view.forward)
+        reload_ = button("", "refresh", "ghost", "Reload")
+        reload_.clicked.connect(self._view.reload)
+        for widget in (back, forward, reload_):
+            bar.addWidget(widget)
+        self._address = _AddressBar(editable=True)
+        self._address.navigate.connect(self._go)
+        bar.addWidget(self._address, 1)
+        self._save_pin = button("Save pin", "check", "primary", "Save this pin to Yamori")
+        self._save_pin.clicked.connect(self._save_current_pin)
+        bar.addWidget(self._save_pin)
+        self._save_all = button(
+            "Save all here",
+            "library",
+            "ghost",
+            "Scroll through this feed or board\nand save its pins",
+        )
+        self._save_all.clicked.connect(self._toggle_collect)
+        bar.addWidget(self._save_all)
+        layout.addLayout(bar)
+
+        intro = QFrame()
+        intro.setObjectName("QuoteCard")
+        strip = QHBoxLayout(intro)
+        strip.setContentsMargins(12, 8, 12, 8)
+        strip.setSpacing(10)
+        shield = PlainLabel("")
+        shield.setPixmap(icons.pixmap("shield", TOKENS.success, 18))
+        strip.addWidget(shield, alignment=Qt.AlignmentFlag.AlignTop)
+        text = PlainLabel(_INTRO, "muted")
+        text.setWordWrap(True)
+        strip.addWidget(text, 1)
+        self._counts = button("", "eye", "ghost", "See every site this window connected to")
+        self._counts.clicked.connect(self._show_log)
+        strip.addWidget(self._counts, alignment=Qt.AlignmentFlag.AlignTop)
+        wipe = button(
+            "Sign out and wipe", "trash", "danger", "Delete this window's cookies and cache"
+        )
+        wipe.clicked.connect(self._wipe)
+        strip.addWidget(wipe, alignment=Qt.AlignmentFlag.AlignTop)
+        layout.addWidget(intro)
+
+        layout.addWidget(self._view, 1)
+        status = QHBoxLayout()
+        self._status = PlainLabel("", "muted")
+        status.addWidget(self._status)
+        status.addWidget(expanding())
+        layout.addLayout(status)
+        self._update_counts()
+        return root
+
+    def sizeHint(self) -> QSize:
+        return QSize(1180, 860)
+
+    # -- navigation --------------------------------------------------------------------------
+
+    def _go(self, url: str) -> None:
+        if classify(url) is None:
+            self._say("This window only opens Pinterest.")
+            return
+        self._page.load(QUrl(url))
+
+    def _on_url(self, url: QUrl) -> None:
+        self._address.show_url(url)
+        text = url.toString()
+        self._save_pin.setEnabled(pin_on_page(text) is not None)
+        self._save_all.setEnabled(is_pinterest_page(text) and pin_on_page(text) is None)
+        if self._collect_timer.isActive():
+            self._stop_collect("Stopped: the page changed.")
+
+    def _show_popup(self, page: _Page) -> None:
+        popup = _Popup(page, self)
+        popup.show()
+
+    def _say(self, text: str) -> None:
+        self._status.setText(text)
+
+    def _update_counts(self) -> None:
+        allowed, blocked = self._guard.totals()
+        self._counts.setText(f"{allowed} requests · {blocked} blocked")
+
+    def _show_log(self) -> None:
+        if self._log is None:
+            self._log = NetworkLog(self._guard, self)
+        self._log.show()
+        self._log.raise_()
+
+    # -- saving ------------------------------------------------------------------------------
+
+    def _save_current_pin(self) -> None:
+        pin_id = pin_on_page(self._page.url().toString())
+        if pin_id is None:
+            return
+        self._save_pin.setEnabled(False)
+        self._say("Saving this pin…")
+        self._page.runJavaScript(_FETCH_PAGE % pin_id, _WORLD)
+        deadline = time.monotonic() + _PAGE_WAIT_MS / 1000
+
+        def poll() -> None:
+            self._page.runJavaScript(_TAKE_PAGE, _WORLD, lambda text: collect(text))
+
+        def collect(text: object) -> None:
+            if not isinstance(text, str) and time.monotonic() < deadline:
+                QTimer.singleShot(250, poll)
+                return
+            page = text.encode() if isinstance(text, str) else b""
+            if 0 < len(page) <= bridge.MAX_PAGE:
+                self._send(bridge.PinPage(pin_id, page))
+            else:
+                self._send(bridge.PinsFound((pin_id,), 0))
+            self._say("Sent to Yamori. It appears in your library once it is downloaded.")
+            self._save_pin.setEnabled(pin_on_page(self._page.url().toString()) == pin_id)
+
+        QTimer.singleShot(250, poll)
+
+    def _toggle_collect(self) -> None:
+        if self._collect_timer.isActive():
+            self._stop_collect("Stopped.")
+            return
+        self._collected.clear()
+        self._hidden = 0
+        self._still = 0
+        self._save_all.setText("Stop")
+        self._say("Scrolling through the page and collecting pins…")
+        self._collect_timer.start()
+
+    def _collect(self) -> None:
+        if not is_pinterest_page(self._page.url().toString()):
+            self._stop_collect("Stopped: this is not a Pinterest page.")
+            return
+        self._page.runJavaScript(_COLLECT_STEP, _WORLD, self._collected_step)
+
+    def _collected_step(self, result: object) -> None:
+        if not self._collect_timer.isActive() or not isinstance(result, str):
+            return
+        try:
+            step = json.loads(result)
+        except ValueError:
+            return
+        before = len(self._collected)
+        for pin_id in step.get("ids", [])[: bridge.MAX_PINS]:
+            if isinstance(pin_id, str):
+                self._collected.setdefault(pin_id, None)
+        hidden = step.get("hidden")
+        if isinstance(hidden, int):
+            self._hidden = max(self._hidden, hidden)
+        grew = len(self._collected) > before
+        self._still = 0 if grew else self._still + 1
+        self._say(f"Collecting pins… {len(self._collected)} found so far.")
+        full = len(self._collected) >= bridge.MAX_PINS
+        if full or (step.get("end") and self._still >= _COLLECT_PATIENCE):
+            self._stop_collect(None)
+
+    def _stop_collect(self, reason: str | None) -> None:
+        self._collect_timer.stop()
+        self._save_all.setText("Save all here")
+        ids = tuple(self._collected)[: bridge.MAX_PINS]
+        if ids or self._hidden:
+            self._send(bridge.PinsFound(ids, self._hidden))
+        found = f"{len(ids)} pin{'s' * (len(ids) != 1)} sent to Yamori."
+        if self._hidden and not ids:
+            found = "Pinterest only shows these pins to signed-in visitors. Sign in to save them."
+        self._say(f"{reason} {found}" if reason else found)
+        self._collected.clear()
+
+    # -- sign out ----------------------------------------------------------------------------
+
+    def _wipe(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Sign out and wipe",
+            "This deletes the cookies, cache and site data of this window, which signs you out "
+            "of Pinterest here. Your Yamori library is not touched. The window closes afterwards.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._profile.cookieStore().deleteAllCookies()
+        self._profile.clearHttpCache()
+        self._profile.clearAllVisitedLinks()
+        self._send(bridge.SignedOut())
+        self._closing_for_wipe = True
+        self.close()
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._collect_timer.stop()
+        super().closeEvent(event)
+
+
+def _profile(storage: Path, guard: _Guard, parent: QWidget) -> QWebEngineProfile:
+    storage.mkdir(mode=0o700, parents=True, exist_ok=True)
+    profile = QWebEngineProfile("pinterest", parent)
+    profile.setPersistentStoragePath(str(storage / "profile"))
+    profile.setCachePath(str(storage / "cache"))
+    profile.setHttpCacheMaximumSize(256 << 20)
+    profile.setPersistentCookiesPolicy(
+        QWebEngineProfile.PersistentCookiesPolicy.AllowPersistentCookies
+    )
+    profile.setSpellCheckEnabled(False)
+    # Look like the Chrome it is, minus the QtWebEngine token, which some sign-in pages refuse.
+    profile.setHttpUserAgent(_QT_TOKEN.sub("", profile.httpUserAgent()))
+    profile.setUrlRequestInterceptor(guard)
+    profile.downloadRequested.connect(_refuse_download)
+    settings = profile.settings()
+    attribute = QWebEngineSettings.WebAttribute
+    for name, value in (
+        (attribute.JavascriptCanOpenWindows, True),  # sign-in windows
+        (attribute.JavascriptCanAccessClipboard, False),
+        (attribute.JavascriptCanPaste, False),
+        (attribute.LocalContentCanAccessRemoteUrls, False),
+        (attribute.LocalContentCanAccessFileUrls, False),
+        (attribute.PluginsEnabled, False),
+        (attribute.PdfViewerEnabled, False),
+        (attribute.ScreenCaptureEnabled, False),
+        (attribute.WebRTCPublicInterfacesOnly, True),
+        (attribute.DnsPrefetchEnabled, False),
+        (attribute.AllowRunningInsecureContent, False),
+        (attribute.NavigateOnDropEnabled, False),
+        (attribute.FullScreenSupportEnabled, False),
+    ):
+        settings.setAttribute(name, value)
+    return profile
+
+
+def _refuse_download(download: QWebEngineDownloadRequest) -> None:
+    download.cancel()

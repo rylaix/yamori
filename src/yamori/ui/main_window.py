@@ -37,8 +37,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from yamori.browser import bridge
 from yamori.config import Settings
-from yamori.domain.links import PostLink, extract_post_links
+from yamori.domain.links import PostLink, extract_post_links, pin_link
 from yamori.domain.models import ArchivedPost
 from yamori.services.archiver import ArchiveOutcome, Archiver, needs_animation_upgrade
 from yamori.services.container import AppServices
@@ -55,6 +56,8 @@ from yamori.ui.media_viewer import MediaViewer
 from yamori.ui.pages.library import LibraryPage
 from yamori.ui.pages.queue import QueuePage
 from yamori.ui.pages.settings import SettingsPage
+from yamori.ui.pinterest import PinterestWindow
+from yamori.ui.pinterest import available as pinterest_available
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import StarfieldRail, Toast, ToastKind, UpdateBanner
 from yamori.ui.workers import ArchiveQueue, BackgroundRunner
@@ -94,6 +97,7 @@ class MainWindow(QMainWindow):
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(_UPDATE_INTERVAL_MS)
         self._update_timer.timeout.connect(self._check_updates)
+        self._pinterest = PinterestWindow(services.context.paths.runtime / "pinterest", self)
 
         self.setWindowTitle("Yamori")
         self.setWindowIcon(QIcon(icons.brand(128)))
@@ -163,6 +167,8 @@ class MainWindow(QMainWindow):
             entry.setToolTip(f"{label} (Ctrl+{index + 1})")
             self._nav.addButton(entry, index)
             rail_layout.addWidget(entry, alignment=Qt.AlignmentFlag.AlignHCenter)
+        rail_layout.addSpacing(10)
+        rail_layout.addWidget(self._pinterest_button(), alignment=Qt.AlignmentFlag.AlignHCenter)
         rail_layout.addStretch(1)
         shield = QLabel()
         sandboxed = self._services.context.sandboxed
@@ -185,6 +191,22 @@ class MainWindow(QMainWindow):
         layout.addLayout(column, 1)
         self.setCentralWidget(root)
         return root
+
+    def _pinterest_button(self) -> QToolButton:
+        entry = QToolButton()
+        entry.setText("Pinterest")
+        entry.setIcon(icons.icon("pin", TOKENS.muted, active=TOKENS.text, size=22))
+        entry.setIconSize(QSize(22, 22))
+        entry.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        entry.setFixedSize(64, 60)
+        entry.setCursor(Qt.CursorShape.PointingHandCursor)
+        if pinterest_available():
+            entry.setToolTip("Browse Pinterest and save pins and boards")
+            entry.clicked.connect(self._pinterest.show)
+        else:
+            entry.setEnabled(False)
+            entry.setToolTip("This build of Yamori does not include the Pinterest window")
+        return entry
 
     def _connect(self) -> None:
         library = self._library
@@ -219,6 +241,17 @@ class MainWindow(QMainWindow):
         self._settings_page.reveal_data_requested.connect(
             lambda: self._opener.reveal_folder(self._services.context.paths.data)
         )
+
+        self._pinterest.pins_found.connect(self._on_pins_found)
+        self._pinterest.page_received.connect(self._on_pin_page)
+        self._pinterest.open_requested.connect(self._open_link)
+        self._pinterest.signed_out.connect(
+            lambda: self._toast.show_message(
+                "Signed out of Pinterest. The window's cookies and cache are deleted.",
+                ToastKind.SUCCESS,
+            )
+        )
+        self._pinterest.failed.connect(lambda text: self._toast.show_message(text, ToastKind.ERROR))
 
         self._queue.outcome.connect(self._on_outcome)
         self._queue.progress.connect(self._queue_page.set_progress)
@@ -310,6 +343,45 @@ class MainWindow(QMainWindow):
         )
         if added and self._services.settings.auto_archive:
             self._queue.submit(added)
+
+    # -- Pinterest window --------------------------------------------------------------------
+
+    def _on_pins_found(self, found: bridge.PinsFound) -> None:
+        if not found.ids:
+            self._toast.show_message(
+                "Pinterest only shows these pins to signed-in visitors. Sign in to save them.",
+                ToastKind.ERROR,
+                6000,
+            )
+            return
+        links = [pin_link(pin_id) for pin_id in found.ids]
+        repository = self._services.repository
+        added = repository.enqueue(links, "pinterest")
+        known = {link.post_id for link in added}
+        revived = repository.revive(link.post_id for link in links if link.post_id not in known)
+        retry = {*known, *revived}
+        already = len(links) - len(retry)
+        detail = f" ({already} already in your library)" if already else ""
+        self._toast.show_message(
+            f"{len(retry)} pin{'s' * (len(retry) != 1)} queued{detail}.", ToastKind.SUCCESS
+        )
+        self._refresh_queue()
+        if retry and self._services.settings.auto_archive:
+            self._queue.submit(link for link in links if link.post_id in retry)
+
+    def _on_pin_page(self, message: bridge.PinPage) -> None:
+        """A pin the user saved from its page: always fetched, even if deleted before."""
+        link = pin_link(message.pin_id)
+        repository = self._services.repository
+        if not repository.enqueue([link], "pinterest") and not repository.revive(
+            [link.post_id], deleted=True
+        ):
+            self._toast.show_message("This pin is already in your library.")
+            return
+        self._services.archiver.supply_page(link.post_id, message.page)
+        self._refresh_queue()
+        self._queue.submit([link])
+        self._toast.show_message("Saving the pin…")
 
     # -- archiving ---------------------------------------------------------------------------
 
@@ -618,6 +690,7 @@ class MainWindow(QMainWindow):
         self._toast.reposition()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._pinterest.close()
         self._runner.shutdown()
         self._io.shutdown()
         self._images.loader.shutdown()

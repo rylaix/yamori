@@ -133,10 +133,10 @@ class PinterestProvider:
         )
         return self.read(body)
 
-    def read(self, page: bytes) -> FetchedPost:
-        """A pin from page bytes fetched elsewhere, such as by the built-in browser."""
+    def read(self, page: bytes, provider: str | None = None) -> FetchedPost:
+        """A pin from page bytes fetched elsewhere, such as by the Pinterest window."""
         post, raw = parse_post(self._parser, "pinterest.pin", page)
-        return FetchedPost(post=post, raw=raw, provider=self.name)
+        return FetchedPost(post=post, raw=raw, provider=provider or self.name)
 
 
 def page_url(key: str) -> str:

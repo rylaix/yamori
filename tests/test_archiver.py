@@ -102,12 +102,31 @@ def test_short_link_does_not_bring_back_a_deleted_pin(tmp_path: Path, fixtures: 
     assert repository.post(pin.post_id) is None
 
 
-def test_archives_a_page_from_the_browser(tmp_path: Path, fixtures: Path) -> None:
-    archiver, repository, _, _ = _archiver(tmp_path, b"")
-    page = (fixtures / "pinterest_pin.html").read_bytes()
+def test_page_from_the_window_is_used_once(tmp_path: Path, fixtures: Path) -> None:
+    archiver, repository, _, _ = _archiver(tmp_path, b"<html>signed out</html>")
+    link = pin_link("424605071146468183")
+    repository.enqueue([link], "test")
+    archiver.supply_page(link.post_id, (fixtures / "pinterest_pin.html").read_bytes())
 
-    outcome = archiver.archive_page(page, "https://www.pinterest.com/pin/424605071146468183/")
+    outcome = archiver.archive(link)
 
     assert outcome.state is LinkState.ARCHIVED
-    assert outcome.post_id == "p424605071146468183"
-    assert repository.post("p424605071146468183") is not None
+    assert outcome.archived is not None
+    assert outcome.archived.provider == "pinterest (signed in)"
+    # Used up: the next attempt goes to the public page, which here has no pin.
+    assert archiver.archive(link).state is LinkState.FAILED
+
+
+def test_page_with_another_pin_is_not_trusted(tmp_path: Path, fixtures: Path) -> None:
+    archiver, repository, _, _ = _archiver(
+        tmp_path, (fixtures / "pinterest_video_pin.html").read_bytes()
+    )
+    link = pin_link("435230751514742748")
+    repository.enqueue([link], "test")
+    archiver.supply_page(link.post_id, (fixtures / "pinterest_pin.html").read_bytes())
+
+    outcome = archiver.archive(link)
+
+    assert outcome.archived is not None
+    assert outcome.archived.id == "p435230751514742748"
+    assert outcome.archived.provider == "pinterest"

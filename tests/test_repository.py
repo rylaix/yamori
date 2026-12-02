@@ -125,3 +125,16 @@ def test_upgrades_a_version_1_library(tmp_path: Path) -> None:
     assert entry.favorite is False
     repo.set_favorite(["7"], True)
     assert repo.entries()[0].favorite is True
+
+
+def test_revive_brings_back_failed_and_only_on_request_deleted(tmp_path: Path) -> None:
+    repo = Repository(tmp_path / "db.sqlite3")
+    repo.enqueue([PostLink("1"), PostLink("2"), PostLink("3"), PostLink("4")], "test")
+    repo.mark("1", LinkState.FAILED, "boom")
+    repo.mark("2", LinkState.UNAVAILABLE, "gone")
+    repo.mark("3", LinkState.DISMISSED)
+    repo.mark("4", LinkState.ARCHIVED)
+
+    assert repo.revive(["1", "2", "3", "4"]) == ["1", "2"]
+    assert repo.revive(["3", "4"], deleted=True) == ["3"]
+    assert {link.post_id for link in repo.links_in(LinkState.PENDING)} == {"1", "2", "3"}

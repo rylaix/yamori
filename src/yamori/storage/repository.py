@@ -223,6 +223,23 @@ class Repository:
             )
         return True
 
+    def revive(self, post_ids: Iterable[str], *, deleted: bool = False) -> list[str]:
+        """Set failed (and, with `deleted`, deleted) links back to pending; return those."""
+        states = [LinkState.FAILED, LinkState.UNAVAILABLE] + [LinkState.DISMISSED] * deleted
+        marks = ", ".join("?" for _ in states)
+        revived: list[str] = []
+        now = _now()
+        with self._transaction() as db:
+            for pid in post_ids:
+                cursor = db.execute(
+                    "UPDATE links SET state = 'pending', error = NULL, updated_at = ?"  # noqa: S608
+                    f" WHERE post_id = ? AND state IN ({marks})",
+                    (now, pid, *states),
+                )
+                if cursor.rowcount:
+                    revived.append(pid)
+        return revived
+
     def requeue(self, post_ids: Iterable[str]) -> None:
         with self._transaction() as db:
             db.executemany(
