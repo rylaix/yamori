@@ -10,7 +10,7 @@ import pytest
 from tests.conftest import InProcessParser
 from yamori.domain.models import MediaKind, Source
 from yamori.providers.base import PostUnavailableError, ProviderError
-from yamori.providers.pinterest import PAGE_HOSTS, PinterestProvider, page_url
+from yamori.providers.pinterest import PAGE_HOSTS, PinterestProvider, _gallery, page_url
 
 PARSER = InProcessParser()
 
@@ -99,3 +99,45 @@ def test_short_links_resolve_through_pin_it() -> None:
         page_url("20")
     with pytest.raises(ProviderError):
         page_url("s../x")
+
+
+def test_gallery_keeps_originals_and_videos_in_order() -> None:
+    data = {
+        "pages": [
+            {
+                "image": {
+                    "url": "https://i.pinimg.com/originals/ab/cd/ef/0123456789abcdef0123456789abcdef.jpg"
+                }
+            },
+            {"video": {"url": "https://v1.pinimg.com/videos/iht/expMp4/aa/bb/cc/clip_720w.mp4"}},
+            {
+                "other": "https://i.pinimg.com/originals/ab/cd/ef/0123456789abcdef0123456789abcdef.jpg"
+            },
+        ]
+    }
+    assert [(m.kind, m.url) for m in _gallery(data)] == [
+        (
+            MediaKind.PHOTO,
+            "https://i.pinimg.com/originals/ab/cd/ef/0123456789abcdef0123456789abcdef.jpg",
+        ),
+        (MediaKind.VIDEO, "https://v1.pinimg.com/videos/iht/expMp4/aa/bb/cc/clip_720w.mp4"),
+    ]
+
+
+def test_gallery_swaps_unshowable_originals_for_the_largest_copy() -> None:
+    data = {
+        "pages": [
+            {
+                "image": "https://i.pinimg.com/originals/12/34/56/fedcba9876543210fedcba9876543210.heic"
+            },
+            {"small": "https://i.pinimg.com/236x/12/34/56/fedcba9876543210fedcba9876543210.jpg"},
+            {"large": "https://i.pinimg.com/736x/12/34/56/fedcba9876543210fedcba9876543210.jpg"},
+            {
+                "avif": "https://i.pinimg.com/originals/ab/cd/ef/0123456789abcdef0123456789abcdef.avif"
+            },
+            {"stray": "https://i.pinimg.com/originals/aa/bb/cc/clip.mp4"},
+        ]
+    }
+    assert [m.url for m in _gallery(data)] == [
+        "https://i.pinimg.com/736x/12/34/56/fedcba9876543210fedcba9876543210.jpg"
+    ]

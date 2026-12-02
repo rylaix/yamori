@@ -15,6 +15,7 @@ only work for signed-in visitors, so boards cannot be read this way.
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Iterator, Mapping
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -323,19 +324,40 @@ def _gallery(data: object) -> tuple[MediaItem, ...]:
     """
     if not isinstance(data, dict):
         return ()
+    urls = list(dict.fromkeys(_urls(data)))
+    # Originals are sometimes HEIC or AVIF, which the library cannot show. For those, take
+    # the largest resized copy of the same picture, which Pinterest serves as JPEG.
+    copies: dict[str, list[tuple[int, str]]] = {}
+    for url in urls:
+        found = _PICTURE.match(url)
+        if found is not None and found.group(1) in _SIZES and _shown(found.group(3)):
+            copies.setdefault(found.group(2), []).append((_SIZES.index(found.group(1)), url))
     items: list[MediaItem] = []
-    seen: set[str] = set()
-    for url in _urls(data):
+    for url in urls:
         if len(items) >= _MAX_GALLERY:
             break
-        if url in seen:
+        if _is_mp4(url):
+            if "/expMp4/" in url:
+                items.append(MediaItem(kind=MediaKind.VIDEO, url=url))
             continue
-        seen.add(url)
-        if _is_mp4(url) and "/expMp4/" in url:
-            items.append(MediaItem(kind=MediaKind.VIDEO, url=url))
-        elif url.startswith("https://i.pinimg.com/originals/"):
+        found = _PICTURE.match(url)
+        if found is None or found.group(1) != "originals":
+            continue
+        if _shown(found.group(3)):
             items.append(MediaItem(kind=MediaKind.PHOTO, url=url))
+        elif copies.get(found.group(2)):
+            items.append(MediaItem(kind=MediaKind.PHOTO, url=min(copies[found.group(2)])[1]))
     return tuple(items)
+
+
+_PICTURE: Final = re.compile(
+    r"^https://i\.pinimg\.com/([a-z0-9]{2,12})/((?:[0-9a-f]{2}/){3}[0-9a-f]{16,64})\.([A-Za-z]{3,4})$"
+)
+_SIZES: Final = ("originals", "1200x", "736x", "564x", "474x", "236x")
+
+
+def _shown(extension: str) -> bool:
+    return extension.lower() in {"jpg", "jpeg", "png", "gif", "webp"}
 
 
 def _urls(value: object, depth: int = 0) -> Iterator[str]:
