@@ -61,6 +61,7 @@ def test_finds_the_pin_of_a_pin_page() -> None:
     [
         bridge.PinsFound(("1", "20"), 3),
         bridge.PinPage("20", b"<html>pin</html>"),
+        bridge.PinsMissing(("20", "21")),
         bridge.OpenLink("https://example.com/a?b=c"),
         bridge.SignedOut(),
     ],
@@ -98,3 +99,13 @@ def test_rejects_bad_pages_and_links() -> None:
     assert bridge.decode(_line({"type": "open", "url": "javascript:alert(1)"})) is None
     assert bridge.decode(_line({"type": "open", "url": "file:///etc/passwd"})) is None
     assert bridge.decode(b"yamori-bridge " + b"x" * bridge.MAX_LINE) is None
+
+
+def test_commands_to_the_window() -> None:
+    assert bridge.parse_command(bridge.fetch_command(["1", "20"])) == ("fetch", ("1", "20"))
+    assert bridge.parse_command(b"show") == ("show", ())
+    assert bridge.parse_command(b"quit\n") == ("quit", ())
+    assert bridge.parse_command(b"fetch ../x 0 e1_abc") is None
+    assert bridge.parse_command(b"fetch 7 ../x 7") == ("fetch", ("7",))
+    assert bridge.parse_command(b"show now") is None
+    assert bridge.parse_command(b"eval alert(1)") is None

@@ -44,6 +44,13 @@ class PinPage:
 
 
 @dataclass(frozen=True, slots=True)
+class PinsMissing:
+    """Pins Yamori asked for whose page the window could not get."""
+
+    ids: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
 class OpenLink:
     """A link to another site, which the window never opens itself."""
 
@@ -55,7 +62,7 @@ class SignedOut:
     """Cookies and cache were wiped; the window's folder can be deleted once it exits."""
 
 
-Message = PinsFound | PinPage | OpenLink | SignedOut
+Message = PinsFound | PinPage | PinsMissing | OpenLink | SignedOut
 
 
 def encode(message: Message) -> bytes:
@@ -64,6 +71,8 @@ def encode(message: Message) -> bytes:
             body: dict[str, object] = {"type": "pins", "ids": list(ids), "hidden": hidden}
         case PinPage(pin_id, page):
             body = {"type": "page", "pin": pin_id, "html": base64.b64encode(page).decode()}
+        case PinsMissing(ids):
+            body = {"type": "missing", "ids": list(ids)}
         case OpenLink(url):
             body = {"type": "open", "url": url}
         case SignedOut():
@@ -86,10 +95,34 @@ def decode(line: bytes) -> Message | None:
             return _pins(body.get("ids"), body.get("hidden"))
         case "page":
             return _page(body.get("pin"), body.get("html"))
+        case "missing":
+            found = _pins(body.get("ids"), 0)
+            return PinsMissing(found.ids) if found else None
         case "open":
             return _link(body.get("url"))
         case "signed-out":
             return SignedOut()
+    return None
+
+
+# -- commands from Yamori to the window ------------------------------------------------------
+
+
+def fetch_command(ids: tuple[str, ...] | list[str]) -> bytes:
+    """Ask the window to fetch these pins' pages with its session."""
+    return b"fetch " + " ".join(ids).encode() + b"\n"
+
+
+def parse_command(line: bytes) -> tuple[str, tuple[str, ...]] | None:
+    """A command line read by the window: show, quit, or fetch with pin IDs."""
+    words = line.decode("ascii", errors="replace").split()
+    if not words:
+        return None
+    if words[0] in {"show", "quit"} and len(words) == 1:
+        return words[0], ()
+    if words[0] == "fetch":
+        ids = tuple(dict.fromkeys(w for w in words[1 : MAX_PINS + 1] if _PIN_ID.fullmatch(w)))
+        return ("fetch", ids) if ids else None
     return None
 
 

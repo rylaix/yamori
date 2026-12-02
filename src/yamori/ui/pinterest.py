@@ -23,9 +23,10 @@ from yamori.browser import bridge
 
 log = logging.getLogger(__name__)
 
+_FETCH_BATCH: Final = 500
 _BOOT: Final = (
-    "import sys; storage = sys.argv[1]; sys.path[:0] = sys.argv[2:]; "
-    "from yamori.browser.main import main; raise SystemExit(main(storage))"
+    "import sys; storage, mode = sys.argv[1:3]; sys.path[:0] = sys.argv[3:]; "
+    "from yamori.browser.main import main; raise SystemExit(main(storage, mode == 'background'))"
 )
 
 
@@ -40,6 +41,8 @@ def available() -> bool:
 class PinterestWindow(QObject):
     pins_found = Signal(object)  # bridge.PinsFound
     page_received = Signal(object)  # bridge.PinPage
+    pins_missing = Signal(object)  # bridge.PinsMissing
+    stopped = Signal()
     open_requested = Signal(str)
     signed_out = Signal()
     failed = Signal(str)
@@ -50,25 +53,58 @@ class PinterestWindow(QObject):
         self._process: QProcess | None = None
         self._buffer = bytearray()
         self._wipe_on_exit = False
+        self._outbox: list[bytes] = []
 
     @property
     def running(self) -> bool:
         return self._process is not None
 
+    @property
+    def has_session(self) -> bool:
+        """Whether the window was used before, so it may hold a Pinterest sign-in."""
+        return (self._storage / "profile").is_dir()
+
     def show(self) -> None:
+        if self._process is None:
+            self._start(background=False)
+        else:
+            self._write(b"show\n")
+
+    def fetch(self, ids: list[str]) -> None:
+        """Have the window fetch these pins' pages with its session, starting it hidden."""
+        if self._process is None:
+            self._start(background=True)
+        for start in range(0, len(ids), _FETCH_BATCH):
+            self._write(bridge.fetch_command(ids[start : start + _FETCH_BATCH]))
+
+    def _write(self, data: bytes) -> None:
+        process = self._process
+        if process is not None and process.state() == QProcess.ProcessState.Running:
+            process.write(data)
+        else:
+            self._outbox.append(data)
+
+    def _flush(self) -> None:
         if self._process is not None:
-            self._process.write(b"show\n")
-            return
+            for data in self._outbox:
+                self._process.write(data)
+        self._outbox.clear()
+
+    def _start(self, *, background: bool) -> None:
         paths = [entry for entry in sys.path if entry and Path(entry).exists()]
         process = QProcess(self)
         process.setProgram(sys.executable)
-        process.setArguments(["-I", "-B", "-X", "utf8", "-c", _BOOT, str(self._storage), *paths])
+        mode = "background" if background else "window"
+        process.setArguments(
+            ["-I", "-B", "-X", "utf8", "-c", _BOOT, str(self._storage), mode, *paths]
+        )
         process.setProcessEnvironment(_environment())
         process.setWorkingDirectory(str(self._storage.parent))
         process.setProcessChannelMode(QProcess.ProcessChannelMode.SeparateChannels)
         process.setStandardErrorFile(QProcess.nullDevice())
         process.readyReadStandardOutput.connect(self._read)
         process.finished.connect(self._finished)
+        process.started.connect(self._flush)
         process.errorOccurred.connect(self._error)
         self._process = process
         self._buffer.clear()
@@ -76,7 +112,7 @@ class PinterestWindow(QObject):
 
     def close(self) -> None:
         if self._process is not None:
-            self._process.write(b"quit\n")
+            self._write(b"quit\n")
             self._process.closeWriteChannel()
             if not self._process.waitForFinished(3000):
                 self._process.kill()
@@ -100,6 +136,8 @@ class PinterestWindow(QObject):
                 self.pins_found.emit(message)
             case bridge.PinPage():
                 self.page_received.emit(message)
+            case bridge.PinsMissing():
+                self.pins_missing.emit(message)
             case bridge.OpenLink(url):
                 self.open_requested.emit(url)
             case bridge.SignedOut():
@@ -108,6 +146,8 @@ class PinterestWindow(QObject):
     def _finished(self, *_: object) -> None:
         self._process = None
         self._buffer.clear()
+        self._outbox.clear()
+        self.stopped.emit()
         if self._wipe_on_exit:
             self._wipe_on_exit = False
             shutil.rmtree(self._storage, ignore_errors=True)
@@ -116,7 +156,9 @@ class PinterestWindow(QObject):
     def _error(self, error: QProcess.ProcessError) -> None:
         if error == QProcess.ProcessError.FailedToStart:
             self._process = None
+            self._outbox.clear()
             self.failed.emit("The Pinterest window could not start.")
+            self.stopped.emit()
 
 
 def _environment() -> QProcessEnvironment:

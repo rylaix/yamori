@@ -2,7 +2,7 @@
 # Copyright (C) 2026 Rylaix
 """Entry point of the browser process, started by Yamori with the window's storage folder.
 
-Yamori talks to this process over its standard input (show, quit) and reads messages from
+Yamori talks to this process over its standard input (show, quit, fetch) and reads messages from
 its standard output (see `bridge`). Chromium's own sandbox stays on: any setting that
 would turn it off is removed before QtWebEngine starts.
 """
@@ -36,7 +36,7 @@ def _harden_environment() -> None:
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
 
 
-def main(storage: str) -> int:
+def main(storage: str, background: bool = False) -> int:
     _harden_environment()
     from PySide6.QtCore import QSocketNotifier
     from PySide6.QtWidgets import QApplication
@@ -56,12 +56,15 @@ def main(storage: str) -> int:
         out.flush()
 
     window = PinterestWindow(Path(storage), send)
-    window.show()
+    if not background:
+        window.show()
+    # Hidden, the window still serves Yamori's requests; it exits when Yamori does.
+    app.setQuitOnLastWindowClosed(not background)
 
     pending = bytearray()
 
     def read_commands() -> None:
-        chunk = os.read(0, 4096)
+        chunk = os.read(0, 65536)
         if not chunk:
             app.quit()  # Yamori went away
             return
@@ -69,14 +72,18 @@ def main(storage: str) -> int:
         while b"\n" in pending:
             line, _, rest = bytes(pending).partition(b"\n")
             pending[:] = rest
-            command = line.strip()
-            if command == b"show":
-                window.showNormal()
-                window.raise_()
-                window.activateWindow()
-            elif command == b"quit":
-                window.close()
-        if len(pending) > 4096:
+            match bridge.parse_command(line):
+                case ("show", _):
+                    app.setQuitOnLastWindowClosed(True)
+                    window.showNormal()
+                    window.raise_()
+                    window.activateWindow()
+                case ("quit", _):
+                    window.close()
+                    app.quit()
+                case ("fetch", ids):
+                    window.fetch_for_yamori(ids)
+        if len(pending) > 1 << 20:
             pending.clear()
 
     notifier = QSocketNotifier(0, QSocketNotifier.Type.Read)

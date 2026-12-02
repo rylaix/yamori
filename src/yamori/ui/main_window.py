@@ -98,6 +98,7 @@ class MainWindow(QMainWindow):
         self._update_timer.setInterval(_UPDATE_INTERVAL_MS)
         self._update_timer.timeout.connect(self._check_updates)
         self._pinterest = PinterestWindow(services.context.paths.runtime / "pinterest", self)
+        self._awaiting: set[str] = set()  # pins whose page the Pinterest window is fetching
 
         self.setWindowTitle("Yamori")
         self.setWindowIcon(QIcon(icons.brand(128)))
@@ -244,6 +245,8 @@ class MainWindow(QMainWindow):
 
         self._pinterest.pins_found.connect(self._on_pins_found)
         self._pinterest.page_received.connect(self._on_pin_page)
+        self._pinterest.pins_missing.connect(self._on_pins_missing)
+        self._pinterest.stopped.connect(self._on_pinterest_stopped)
         self._pinterest.open_requested.connect(self._open_link)
         self._pinterest.signed_out.connect(
             lambda: self._toast.show_message(
@@ -342,7 +345,7 @@ class MainWindow(QMainWindow):
             ToastKind.SUCCESS,
         )
         if added and self._services.settings.auto_archive:
-            self._queue.submit(added)
+            self._submit(added)
 
     # -- Pinterest window --------------------------------------------------------------------
 
@@ -367,11 +370,52 @@ class MainWindow(QMainWindow):
         )
         self._refresh_queue()
         if retry and self._services.settings.auto_archive:
-            self._queue.submit(link for link in links if link.post_id in retry)
+            self._submit([link for link in links if link.post_id in retry])
+
+    def _submit(self, links: Iterable[PostLink]) -> None:
+        """Archive `links`; pins go through the Pinterest window if it may hold a sign-in.
+
+        Pinterest hides many pins from logged-out visitors (secret boards, mature content),
+        so a pin page fetched with the window's session reaches far more of them.
+        """
+        direct: list[PostLink] = []
+        via_window: list[PostLink] = []
+        use_window = pinterest_available() and self._pinterest.has_session
+        for link in links:
+            if (
+                use_window
+                and link.post_id.startswith("p")
+                and not self._queue.is_active(link.post_id)
+            ):
+                via_window.append(link)
+            else:
+                direct.append(link)
+        if direct:
+            self._queue.submit(direct)
+        fresh = [link.post_id for link in via_window if link.post_id not in self._awaiting]
+        if fresh:
+            self._awaiting.update(fresh)
+            self._pinterest.fetch([key.removeprefix("p") for key in fresh])
+
+    def _on_pins_missing(self, message: bridge.PinsMissing) -> None:
+        keys = [f"p{pin_id}" for pin_id in message.ids if f"p{pin_id}" in self._awaiting]
+        self._awaiting.difference_update(keys)
+        self._queue.submit(pin_link(key[1:]) for key in keys)  # try the public page instead
+
+    def _on_pinterest_stopped(self) -> None:
+        if self._awaiting:
+            keys = sorted(self._awaiting)
+            self._awaiting.clear()
+            self._queue.submit(pin_link(key[1:]) for key in keys)
 
     def _on_pin_page(self, message: bridge.PinPage) -> None:
-        """A pin the user saved from its page: always fetched, even if deleted before."""
+        """A pin page: one Yamori asked for, or one the user saved (even if deleted before)."""
         link = pin_link(message.pin_id)
+        if link.post_id in self._awaiting:
+            self._awaiting.discard(link.post_id)
+            self._services.archiver.supply_page(link.post_id, message.page)
+            self._queue.submit([link])
+            return
         repository = self._services.repository
         if not repository.enqueue([link], "pinterest") and not repository.revive(
             [link.post_id], deleted=True
@@ -386,7 +430,7 @@ class MainWindow(QMainWindow):
     # -- archiving ---------------------------------------------------------------------------
 
     def _archive_pending(self) -> None:
-        self._queue.submit(self._services.repository.links_in(LinkState.PENDING))
+        self._submit(self._services.repository.links_in(LinkState.PENDING))
         self._refresh_queue()
 
     def _retry_failed(self) -> None:
@@ -397,8 +441,8 @@ class MainWindow(QMainWindow):
         repository = self._services.repository
         repository.requeue(post_ids)
         wanted = set(post_ids)
-        self._queue.submit(
-            link for link in repository.links_in(LinkState.PENDING) if link.post_id in wanted
+        self._submit(
+            [link for link in repository.links_in(LinkState.PENDING) if link.post_id in wanted]
         )
         self._refresh_queue()
 

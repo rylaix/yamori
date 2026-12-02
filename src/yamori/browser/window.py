@@ -49,6 +49,10 @@ _WORLD: Final = QWebEngineScript.ScriptWorldId.ApplicationWorld
 _COLLECT_EVERY_MS: Final = 700
 _COLLECT_PATIENCE: Final = 5
 _PAGE_WAIT_MS: Final = 20_000
+_FETCH_GAP_MS: Final = 900
+"""Pause between two pin pages fetched for Yamori, to stay a polite visitor."""
+_FETCHER_HOME: Final = "https://www.pinterest.com/robots.txt"
+"""A small page on Pinterest's own site, so the fetcher's requests carry the session."""
 _QT_TOKEN: Final = re.compile(r" ?QtWebEngine/[0-9.]+")
 
 # Reads the pin links in the page's grid, then scrolls on. Pinterest's grid only keeps the
@@ -251,6 +255,85 @@ class NetworkLog(QDialog):
                 self._table.setItem(row, column, QTableWidgetItem(text))
 
 
+class _PageFetcher:
+    """Fetches pin pages with the window's session, one at a time, off screen.
+
+    It works from a hidden page showing Pinterest's robots.txt: plain text, no scripts of
+    Pinterest's own, but the same site, so the requests carry the signed-in session.
+    """
+
+    def __init__(
+        self,
+        profile: QWebEngineProfile,
+        send: Callable[[bridge.Message], None],
+        progress: Callable[[int, int], None],
+    ) -> None:
+        self._page = QWebEnginePage(profile)
+        self._send = send
+        self._progress = progress
+        self._queue: dict[str, None] = {}
+        self._ready = False
+        self._busy = False
+        self._done = 0
+        self._page.loadFinished.connect(self._loaded)
+        self._page.load(QUrl(_FETCHER_HOME))
+
+    def add(self, ids: tuple[str, ...]) -> None:
+        for pin_id in ids:
+            self._queue.setdefault(pin_id, None)
+        self._next()
+
+    def _loaded(self, ok: bool) -> None:
+        self._ready = ok
+        if ok:
+            self._next()
+        else:
+            QTimer.singleShot(5000, lambda: self._page.load(QUrl(_FETCHER_HOME)))
+
+    def _next(self) -> None:
+        if self._busy or not self._ready:
+            return
+        if not self._queue:
+            self._done = 0
+            self._progress(0, 0)
+            return
+        pin_id = next(iter(self._queue))
+        del self._queue[pin_id]
+        self._busy = True
+        self._progress(self._done, self._done + len(self._queue) + 1)
+        fetch_page(self._page, pin_id, lambda page: self._finished(pin_id, page))
+
+    def _finished(self, pin_id: str, page: bytes) -> None:
+        if page:
+            self._send(bridge.PinPage(pin_id, page))
+        else:
+            self._send(bridge.PinsMissing((pin_id,)))
+        self._done += 1
+        self._busy = False
+        QTimer.singleShot(_FETCH_GAP_MS, self._next)
+
+
+def fetch_page(page: QWebEnginePage, pin_id: str, done: Callable[[bytes], None]) -> None:
+    """Fetch a pin's page with the session of `page`; `done` gets b"" if that failed."""
+    page.runJavaScript(_FETCH_PAGE % pin_id, _WORLD)
+    deadline = time.monotonic() + _PAGE_WAIT_MS / 1000
+
+    def poll() -> None:
+        page.runJavaScript(_TAKE_PAGE, _WORLD, take)
+
+    def take(text: object) -> None:
+        if not isinstance(text, str):
+            if time.monotonic() < deadline:
+                QTimer.singleShot(250, poll)
+            else:
+                done(b"")
+            return
+        body = text.encode()
+        done(body if 0 < len(body) <= bridge.MAX_PAGE else b"")
+
+    QTimer.singleShot(250, poll)
+
+
 class PinterestWindow(QMainWindow):
     def __init__(self, storage: Path, send: Callable[[bridge.Message], None]) -> None:
         super().__init__()
@@ -277,6 +360,7 @@ class PinterestWindow(QMainWindow):
         self._still = 0
 
         self.setCentralWidget(self._build())
+        self._fetcher = _PageFetcher(self._profile, send, self._fetch_progress)
         self._page.urlChanged.connect(self._on_url)
         self._guard.changed.connect(self._update_counts)
         self._page.load(QUrl(HOME))
@@ -341,6 +425,8 @@ class PinterestWindow(QMainWindow):
         self._status = PlainLabel("", "muted")
         status.addWidget(self._status)
         status.addWidget(expanding())
+        self._fetching = PlainLabel("", "muted")
+        status.addWidget(self._fetching)
         layout.addLayout(status)
         self._update_counts()
         return root
@@ -389,25 +475,24 @@ class PinterestWindow(QMainWindow):
             return
         self._save_pin.setEnabled(False)
         self._say("Saving this pin…")
-        self._page.runJavaScript(_FETCH_PAGE % pin_id, _WORLD)
-        deadline = time.monotonic() + _PAGE_WAIT_MS / 1000
 
-        def poll() -> None:
-            self._page.runJavaScript(_TAKE_PAGE, _WORLD, lambda text: collect(text))
-
-        def collect(text: object) -> None:
-            if not isinstance(text, str) and time.monotonic() < deadline:
-                QTimer.singleShot(250, poll)
-                return
-            page = text.encode() if isinstance(text, str) else b""
-            if 0 < len(page) <= bridge.MAX_PAGE:
+        def sent(page: bytes) -> None:
+            if page:
                 self._send(bridge.PinPage(pin_id, page))
             else:
                 self._send(bridge.PinsFound((pin_id,), 0))
             self._say("Sent to Yamori. It appears in your library once it is downloaded.")
             self._save_pin.setEnabled(pin_on_page(self._page.url().toString()) == pin_id)
 
-        QTimer.singleShot(250, poll)
+        fetch_page(self._page, pin_id, sent)
+
+    def fetch_for_yamori(self, ids: tuple[str, ...]) -> None:
+        """Yamori asks for these pins' pages; they are fetched one by one in the background."""
+        self._fetcher.add(ids)
+
+    def _fetch_progress(self, done: int, total: int) -> None:
+        text = f"Downloading pin details for Yamori: {done} of {total}" if total else ""
+        self._fetching.setText(text)
 
     def _toggle_collect(self) -> None:
         if self._collect_timer.isActive():
