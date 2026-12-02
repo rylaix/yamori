@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
-"""On-disk layout of archived posts: `data/posts/<post id>/`.
+"""On-disk layout of archived posts: `data/posts/<post id>/`, or `data/posts/p<pin id>/` for pins.
 
 Each folder is self-contained: the media files, the author's avatar and banner, and
 `post.json` with the normalized post and the provider's raw response. Folders are built in a
@@ -32,7 +32,7 @@ log = logging.getLogger(__name__)
 ContentClass = Literal["image", "video"]
 
 SIDECAR_NAME: Final = "post.json"
-_POST_ID: Final = re.compile(r"^[0-9]{1,20}$")
+_POST_ID: Final = re.compile(r"^p?[0-9]{1,20}$")  # "p" marks a Pinterest pin
 _LOCAL_NAME: Final = re.compile(r"^[a-z0-9_]{1,48}\.[a-z0-9]{2,5}$")
 _STAGING_MARK: Final = ".staging-"
 _RETIRED_MARK: Final = ".retired-"

@@ -17,7 +17,7 @@ from html import escape
 from typing import Final
 from urllib.parse import quote
 
-from yamori.domain.models import TextLink
+from yamori.domain.models import PINTEREST_ORIGIN, Source, TextLink
 
 _TOKENS: Final = re.compile(
     r"(?P<url>https?://[^\s<>\"'`]+)"
@@ -41,7 +41,9 @@ class RichText:
         return None
 
 
-def render_post_text(text: str, links: Sequence[TextLink], accent: str) -> RichText:
+def render_post_text(
+    text: str, links: Sequence[TextLink], accent: str, source: Source = Source.X
+) -> RichText:
     labels = {link.url: link.display for link in links if link.display}
     parts: list[str] = []
     targets: list[str] = []
@@ -63,12 +65,14 @@ def render_post_text(text: str, links: Sequence[TextLink], accent: str) -> RichT
                 continue
             rendered = anchor(labels.get(url) or _short_label(url), url)
         elif mention := match["mention"]:
+            if source is Source.PINTEREST:
+                continue  # an @name in a pin description is not a Pinterest profile
             rendered = anchor(f"@{mention}", f"https://x.com/{mention}")
         else:
             tag = match["tag"]
             if tag.isdigit():
                 continue
-            rendered = anchor(f"#{tag}", f"https://x.com/hashtag/{quote(tag)}")
+            rendered = anchor(f"#{tag}", _hashtag_url(tag, source))
         parts.append(escape(text[cursor:start]))
         parts.append(rendered)
         cursor = end
@@ -76,6 +80,12 @@ def render_post_text(text: str, links: Sequence[TextLink], accent: str) -> RichT
     parts.append(escape(text[cursor:]))
     html = f'<span style="white-space:pre-wrap">{"".join(parts)}</span>'
     return RichText(html=html, targets=tuple(targets))
+
+
+def _hashtag_url(tag: str, source: Source) -> str:
+    if source is Source.PINTEREST:
+        return f"{PINTEREST_ORIGIN}/search/pins/?q={quote('#' + tag)}"
+    return f"https://x.com/hashtag/{quote(tag)}"
 
 
 def _short_label(url: str) -> str:

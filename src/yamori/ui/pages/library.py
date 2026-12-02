@@ -290,12 +290,12 @@ class LibraryPage(QWidget):
         ]
 
         single: tuple[tuple[str, str, Callable[[ArchivedPost], None], str], ...] = (
-            ("Open on X", "external", lambda a: self.link_requested.emit(a.post.url),
-             "Open the original post (asks first)"),
+            ("Open original", "external", lambda a: self.link_requested.emit(a.post.url),
+             "Open the original post or pin (asks first)"),
             ("Files", "folder", lambda a: self.reveal_requested.emit(a.id),
              "Show downloaded files"),
             ("Copy link", "copy", lambda a: self.copy_requested.emit(a.post.url),
-             "Copy the post's x.com link"),
+             "Copy the link to the original post or pin"),
         )  # fmt: skip
         for label, icon_name, handler, tip in single:
             widget = button(label, icon_name, "ghost", tip)
@@ -750,7 +750,8 @@ class LibraryPage(QWidget):
         menu = QMenu(self)
         if len(selection) == 1:
             archived = selection[0].archived
-            menu.addAction(icons.icon("external", TOKENS.text), "Open on X",
+            menu.addAction(icons.icon("external", TOKENS.text),
+                           f"Open on {archived.post.source.label}",
                            lambda: self.link_requested.emit(archived.post.url))  # fmt: skip
             menu.addAction(icons.icon("copy", TOKENS.text), "Copy link",
                            lambda: self.copy_requested.emit(archived.post.url))  # fmt: skip

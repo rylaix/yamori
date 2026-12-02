@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -34,6 +35,7 @@ SORT_ROLE: Final = Qt.ItemDataRole.UserRole + 3
 ENTRY_ROLE: Final = Qt.ItemDataRole.UserRole + 4
 POST_IDS_MIME: Final = "application/x-yamori-post-ids"
 _ROOT: Final = QModelIndex()
+_POST_KEY: Final = re.compile(r"p?[0-9]{1,20}")
 
 
 class MediaFilter(StrEnum):
@@ -75,11 +77,11 @@ def encode_post_ids(post_ids: Sequence[str]) -> QMimeData:
 
 
 def decode_post_ids(mime: QMimeData) -> list[str]:
-    """Post ids from an internal drag; anything that is not a bare numeric id is dropped."""
+    """Post keys from an internal drag; anything that is not a numeric id or "p<id>" is dropped."""
     if not mime.hasFormat(POST_IDS_MIME):
         return []
     raw = bytes(mime.data(POST_IDS_MIME).data()).decode("ascii", errors="ignore")
-    return [pid for pid in raw.split("\n") if pid.isdigit() and len(pid) <= 20]
+    return [pid for pid in raw.split("\n") if _POST_KEY.fullmatch(pid)]
 
 
 class SortOrder(StrEnum):
@@ -109,8 +111,12 @@ class PostListModel(QAbstractListModel):
             return archived.post.author.name
         if role == SEARCH_ROLE:
             post = archived.post
-            quoted = post.quoted.text if post.quoted else ""
-            return f"{post.author.name}\n@{post.author.handle}\n{post.text}\n{quoted}".casefold()
+            extra = [post.quoted.text if post.quoted else "", post.title or ""]
+            if post.board is not None:
+                extra.append(post.board.name)
+            return "\n".join(
+                [post.author.name, f"@{post.author.handle}", post.text, *extra]
+            ).casefold()
         if role == SORT_ROLE:
             moment = (
                 archived.archived_at

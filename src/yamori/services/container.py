@@ -13,6 +13,7 @@ from yamori.net.http import HttpOptions, SafeHttpClient
 from yamori.providers import (
     FallbackProvider,
     FxTwitterProvider,
+    PinterestProvider,
     PostProvider,
     SyndicationProvider,
     WaybackProvider,
@@ -65,6 +66,7 @@ class AppServices:
             repository=repository,
             max_media_bytes=settings.max_media_bytes,
             animation_encoder=AnimationEncoder.discover(),
+            pinterest=PinterestProvider(http, parser),
         )
         return cls(
             context, settings_store, settings, http, parser, repository, media_store, archiver

@@ -14,7 +14,7 @@ from PySide6.QtGui import QColor, QImage, QImageWriter
 
 from yamori.isolation import imaging
 from yamori.isolation.contract import TaskFailedError, failure, success
-from yamori.providers import fxtwitter, syndication, wayback
+from yamori.providers import fxtwitter, pinterest, syndication, wayback
 from yamori.providers.base import PostUnavailableError, ProviderError
 from yamori.services.updates import read_release
 from yamori.sources.telegram_export import ExportFormatError, read_html_page, read_json_export
@@ -67,6 +67,7 @@ TASKS: Final[Mapping[str, Task]] = {
     "x-embed": _provider(syndication.read_response),
     "fxtwitter": _provider(fxtwitter.read_response),
     "wayback.cdx": _provider(wayback.read_cdx),
+    "pinterest.pin": _provider(pinterest.read_page),
     "wayback.page": _wayback_page,
     "telegram.json": _telegram(read_json_export),
     "telegram.html": _telegram(read_html_page),
@@ -118,6 +119,15 @@ _PAGE: Final = (
     b'<meta property="og:description" content="&#x201C;t&amp;t&#x201D;">'
     b'<meta property="og:image" content="https://pbs.twimg.com/media/a.jpg"></head></html>'
 )
+_PIN_PAGE: Final = (
+    b'<script>window.__PWS_RELAY_REGISTER_COMPLETED_REQUEST__("%7B%7D", {"data": {'
+    b'"v3GetPinQueryv2": {"__typename": "PinResponse", "data": {"entityId": "1", "title": "t",'
+    b' "createdAt": "Wed, 02 Dec 2026 03:16:20 +0000", "pinner": {"entityId": "2",'
+    b' "username": "n"}, "board": {"name": "b", "url": "/n/b/"}, "link": "https://example.com/",'
+    b' "images_orig": {"url": "https://i.pinimg.com/originals/a.jpg"}, "videos": {"videoList":'
+    b' {"v720P": {"url": "https://v1.pinimg.com/videos/a_720w.mp4", "thumbnail":'
+    b' "https://i.pinimg.com/videos/a.jpg"}}}, "carouselData": {"slots": []}}}}});</script>'
+)
 _TELEGRAM: Final = (
     b'{"messages": [{"id": 1, "type": "message", "date_unixtime": "1", "text": ["see ",'
     b' {"type": "link", "text": "https://x.com/n/status/2"}]}]}'
@@ -134,6 +144,8 @@ def warm_up() -> None:
         ("x-embed", {}, b'{"__typename": "TweetTombstone"}'),
         ("x-embed", {}, b"<html>not json</html>"),
         ("fxtwitter", {}, _FXTWITTER),
+        ("pinterest.pin", {}, _PIN_PAGE),
+        ("pinterest.pin", {}, b"<html>no pin</html>"),
         ("wayback.cdx", {}, b'[["timestamp", "original"], ["20220218094044", "https://x.com/"]]'),
         (
             "wayback.page",

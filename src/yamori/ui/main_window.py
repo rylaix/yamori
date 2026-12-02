@@ -300,12 +300,12 @@ class MainWindow(QMainWindow):
         added = self._services.repository.enqueue(links, source)
         self._refresh_queue()
         if not found:
-            self._toast.show_message("No X post links found.", ToastKind.ERROR)
+            self._toast.show_message("No X post or Pinterest pin links found.", ToastKind.ERROR)
             return
         known = found - len(added)
         detail = f" ({known} already known)" if known else ""
         self._toast.show_message(
-            f"{len(added)} new post link{'s' * (len(added) != 1)} queued{detail}.",
+            f"{len(added)} new link{'s' * (len(added) != 1)} queued{detail}.",
             ToastKind.SUCCESS,
         )
         if added and self._services.settings.auto_archive:
@@ -338,7 +338,8 @@ class MainWindow(QMainWindow):
 
     def _on_outcome(self, outcome: ArchiveOutcome) -> None:
         if outcome.archived is not None:
-            self._library.apply_entries(self._services.repository.entries([outcome.post_id]))
+            key = outcome.archived.id  # differs from the link for pin.it short links
+            self._library.apply_entries(self._services.repository.entries([key]))
         self._refresh_timer.start()
 
     def _on_drained(self) -> None:

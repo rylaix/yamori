@@ -20,9 +20,11 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 TWITTER_MEDIA_HOSTS: Final = frozenset({"pbs.twimg.com", "video.twimg.com"})
+PINTEREST_MEDIA_HOSTS: Final = frozenset({"i.pinimg.com", "v1.pinimg.com"})
 WAYBACK_HOST: Final = "web.archive.org"
-# Media may come from X's CDN or, for posts recovered from the Wayback Machine, from its copy.
-MEDIA_HOSTS: Final = TWITTER_MEDIA_HOSTS | {WAYBACK_HOST}
+# Media comes from X's or Pinterest's CDN or, for posts recovered from the Wayback Machine,
+# from its copy.
+MEDIA_HOSTS: Final = TWITTER_MEDIA_HOSTS | PINTEREST_MEDIA_HOSTS | {WAYBACK_HOST}
 
 _USER_AGENT: Final = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 _MAX_REDIRECTS: Final = 4

@@ -2,6 +2,9 @@
 # Copyright (C) 2026 Rylaix
 """Normalized, provider-independent representation of an archived post.
 
+A post comes from one source: an X post or a Pinterest pin. Both share one model; the fields
+only one source has (a pin's title, board and website) are simply empty for the other.
+
 All models are immutable and strictly validated, so a tampered sidecar or a hostile API
 response cannot smuggle in path traversal, odd identifiers or unexpected fields.
 """
@@ -23,10 +26,22 @@ LongText = Annotated[str, StringConstraints(max_length=100_000)]
 RemoteUrl = Annotated[str, StringConstraints(pattern=r"^https://", max_length=4_096)]
 
 X_ORIGIN: Final = "https://x.com"
+PINTEREST_ORIGIN: Final = "https://www.pinterest.com"
+PIN_KEY_PREFIX: Final = "p"
+"""Library keys of pins start with this letter, so they can never collide with X post IDs."""
 
 
 class _Model(BaseModel):
     model_config = ConfigDict(frozen=True, extra="forbid")
+
+
+class Source(StrEnum):
+    X = "x"
+    PINTEREST = "pinterest"
+
+    @property
+    def label(self) -> str:
+        return "Pinterest" if self is Source.PINTEREST else "X"
 
 
 class MediaKind(StrEnum):
@@ -40,6 +55,7 @@ class MediaKind(StrEnum):
 
 
 class Author(_Model):
+    source: Source = Source.X
     id: UserId
     handle: Handle
     name: ShortText
@@ -52,6 +68,8 @@ class Author(_Model):
 
     @property
     def profile_url(self) -> str:
+        if self.source is Source.PINTEREST:
+            return f"{PINTEREST_ORIGIN}/{self.handle}/"
         return f"{X_ORIGIN}/{self.handle}"
 
 
@@ -74,6 +92,13 @@ class TextLink(_Model):
     display: ShortText
 
 
+class Board(_Model):
+    """The Pinterest board a pin was saved to."""
+
+    name: ShortText
+    url: RemoteUrl
+
+
 class Engagement(_Model):
     replies: int | None = None
     reposts: int | None = None
@@ -81,11 +106,14 @@ class Engagement(_Model):
     quotes: int | None = None
     bookmarks: int | None = None
     views: int | None = None
+    saves: int | None = None
 
 
 class Post(_Model):
+    source: Source = Source.X
     id: PostId
     author: Author
+    title: ShortText | None = None
     text: LongText
     created_at: AwareDatetime
     lang: ShortText | None = None
@@ -95,9 +123,19 @@ class Post(_Model):
     engagement: Engagement = Engagement()
     reply_to: Handle | None = None
     quoted: Post | None = None
+    board: Board | None = None
+    website: TextLink | None = None
+    """For a pin: the page the picture was saved from, kept in case the pin disappears."""
+
+    @property
+    def key(self) -> str:
+        """The library key: the post ID for X, the pin ID with a prefix for Pinterest."""
+        return f"{PIN_KEY_PREFIX}{self.id}" if self.source is Source.PINTEREST else self.id
 
     @property
     def url(self) -> str:
+        if self.source is Source.PINTEREST:
+            return f"{PINTEREST_ORIGIN}/pin/{self.id}/"
         return f"{X_ORIGIN}/{self.author.handle}/status/{self.id}"
 
     @property
@@ -116,4 +154,4 @@ class ArchivedPost(_Model):
 
     @property
     def id(self) -> str:
-        return self.post.id
+        return self.post.key

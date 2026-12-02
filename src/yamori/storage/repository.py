@@ -204,6 +204,25 @@ class Repository:
                 (state, error, _now(), state, post_id),
             )
 
+    def adopt_alias(self, alias: str, key: str) -> bool:
+        """Record that the link `alias` (a pin.it short link) leads to the post `key`.
+
+        Returns False if the user deleted that post earlier, so it must not come back.
+        """
+        now = _now()
+        with self._transaction() as db:
+            row = db.execute("SELECT state FROM links WHERE post_id = ?", (key,)).fetchone()
+            if row is not None and row["state"] == LinkState.DISMISSED:
+                return False
+            source = db.execute("SELECT source FROM links WHERE post_id = ?", (alias,)).fetchone()
+            db.execute(
+                "INSERT OR IGNORE INTO links"
+                " (post_id, handle, source, state, discovered_at, updated_at)"
+                " VALUES (?, NULL, ?, ?, ?, ?)",
+                (key, source["source"] if source else "link", LinkState.PENDING, now, now),
+            )
+        return True
+
     def requeue(self, post_ids: Iterable[str]) -> None:
         with self._transaction() as db:
             db.executemany(

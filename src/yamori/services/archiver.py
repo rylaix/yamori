@@ -11,9 +11,10 @@ from pathlib import Path
 from typing import Final
 
 from yamori.domain.links import PostLink
-from yamori.domain.models import ArchivedPost, MediaItem, MediaKind, Post
+from yamori.domain.models import ArchivedPost, MediaItem, MediaKind, Post, Source
 from yamori.net.http import NetworkError
 from yamori.providers.base import PostProvider, PostUnavailableError, ProviderError
+from yamori.providers.pinterest import PinterestProvider
 from yamori.services.animation import AnimationEncoder, AnimationError
 from yamori.storage.media_store import (
     ContentClass,
@@ -46,10 +47,12 @@ class Archiver:
         repository: Repository,
         max_media_bytes: int,
         animation_encoder: AnimationEncoder | None = None,
+        pinterest: PinterestProvider | None = None,
     ) -> None:
         # Both attributes may be swapped at runtime when settings change; a single reference
         # assignment is atomic, and in-flight jobs finish with the old value.
         self.provider = provider
+        self.pinterest = pinterest
         self.max_media_bytes = max_media_bytes
         self._store = store
         self._repository = repository
@@ -58,8 +61,12 @@ class Archiver:
     def archive(self, link: PostLink) -> ArchiveOutcome:
         post_id = link.post_id
         try:
-            fetched = self.provider.fetch(post_id, link.handle)
-            with self._store.staging(post_id, self.max_media_bytes) as area:
+            fetched = self._provider_for(link).fetch(post_id, link.handle)
+            key = fetched.post.key
+            if key != post_id and not self._repository.adopt_alias(post_id, key):
+                # A short link to a pin the user deleted earlier: keep it deleted.
+                return self._settle(post_id, LinkState.DISMISSED, None)
+            with self._store.staging(key, self.max_media_bytes) as area:
                 post = self._materialize(fetched.post, area, prefix="")
                 archived = ArchivedPost(
                     post=post, archived_at=datetime.now(UTC), provider=fetched.provider
@@ -80,8 +87,50 @@ class Archiver:
             return self._settle(post_id, LinkState.FAILED, str(exc))
 
         self._repository.mark(post_id, LinkState.ARCHIVED)
-        log.info("Archived post %s (%d media)", post_id, len(post.media))
+        if key != post_id:
+            self._repository.mark(key, LinkState.ARCHIVED)
+        log.info("Archived post %s (%d media)", key, len(post.media))
         return ArchiveOutcome(post_id, LinkState.ARCHIVED, archived=archived)
+
+    def archive_page(self, page: bytes, source_url: str) -> ArchiveOutcome:
+        """Archive a pin from page bytes fetched elsewhere, rather than by the provider."""
+        if self.pinterest is None:
+            raise ProviderError("Pinterest support is not available")
+        try:
+            fetched = self.pinterest.read(page)
+        except PostUnavailableError as exc:
+            return ArchiveOutcome("", LinkState.UNAVAILABLE, message=str(exc))
+        except ProviderError as exc:
+            return ArchiveOutcome("", LinkState.FAILED, message=str(exc))
+        key = fetched.post.key
+        self._repository.enqueue([PostLink(key)], "browser")
+        try:
+            with self._store.staging(key, self.max_media_bytes) as area:
+                post = self._materialize(fetched.post, area, prefix="")
+                archived = ArchivedPost(
+                    post=post, archived_at=datetime.now(UTC), provider="pinterest-browser"
+                )
+                area.write_sidecar(
+                    {
+                        "schema": SIDECAR_SCHEMA,
+                        "source_url": source_url,
+                        "archive": archived.model_dump(mode="json"),
+                        "raw": dict(fetched.raw),
+                    }
+                )
+            self._repository.save_post(archived)
+        except (NetworkError, UnexpectedContentError, OSError) as exc:
+            log.warning("Archiving %s from the browser failed: %s", key, exc)
+            return self._settle(key, LinkState.FAILED, str(exc))
+        self._repository.mark(key, LinkState.ARCHIVED)
+        return ArchiveOutcome(key, LinkState.ARCHIVED, archived=archived)
+
+    def _provider_for(self, link: PostLink) -> PostProvider:
+        if link.source is Source.PINTEREST:
+            if self.pinterest is None:
+                raise ProviderError("Pinterest support is not available")
+            return self.pinterest
+        return self.provider
 
     def upgrade_animations(self, archived: ArchivedPost) -> ArchivedPost | None:
         """Convert GIFs that an earlier run (or a run without ffmpeg) stored as MP4.
@@ -111,7 +160,7 @@ class Archiver:
         quoted = self._convert_gifs(area, post.quoted) if post.quoted else None
         return post.model_copy(update={"media": media, "quoted": quoted})
 
-    def _settle(self, post_id: str, state: LinkState, message: str) -> ArchiveOutcome:
+    def _settle(self, post_id: str, state: LinkState, message: str | None) -> ArchiveOutcome:
         self._repository.mark(post_id, state, message)
         return ArchiveOutcome(post_id, state, message=message)
 
