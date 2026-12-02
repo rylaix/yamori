@@ -13,8 +13,14 @@ from PySide6.QtCore import QSize
 from PySide6.QtGui import QColor, QImage
 from PySide6.QtWidgets import QApplication
 
+from tests.conftest import InProcessParser
 from yamori.ui.heap import HeapTrimmer
-from yamori.ui.images import ImageCache, decode_covering, stepped
+from yamori.ui.images import ImageCache, configure_image_decoding, decode_covering, stepped
+
+
+@pytest.fixture(autouse=True)
+def _decode_in_process() -> None:
+    configure_image_decoding(InProcessParser())
 
 
 @pytest.fixture(scope="module")

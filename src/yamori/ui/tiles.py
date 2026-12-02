@@ -109,13 +109,13 @@ class PostTileDelegate(QStyledItemDelegate):
         post = archived.post
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
         hovered = bool(option.state & QStyle.StateFlag.State_MouseOver)
-        hover, select, appear, glow = self._levels(post.id, hovered, selected)
+        hover, select, appear, glow = self._levels(post.key, hovered, selected)
         ratio = painter.device().devicePixelRatioF() if painter.device() else 1.0
 
         tile = QRectF(option.rect).adjusted(GAP / 2, GAP / 2, -GAP / 2, -GAP / 2)
         view = self.parent()
         overscroll = int(view.property("overscroll") or 0) if isinstance(view, QListView) else 0
-        press = self._motion.value("press", post.id, 0.0) if self._motion else 0.0
+        press = self._motion.value("press", post.key, 0.0) if self._motion else 0.0
         painter.save()
         if overscroll:  # rubber-band stretch at the ends of the grid
             painter.translate(0, overscroll)
@@ -153,7 +153,7 @@ class PostTileDelegate(QStyledItemDelegate):
         painter.setClipPath(image_clip.united(bottom_square).intersected(shape))
         thumb = self._thumbnail(archived)
         if thumb is not None and self._paint_image(
-            painter, post.id, thumb, image_rect, ratio, hover
+            painter, post.key, thumb, image_rect, ratio, hover
         ):
             self._paint_spotlight(painter, image_rect, hover, view, overscroll)
             self._paint_badges(painter, archived, image_rect)
@@ -288,14 +288,14 @@ class PostTileDelegate(QStyledItemDelegate):
         strip = QRectF(tile.left(), tile.bottom() - CAPTION, tile.width(), CAPTION)
         left = strip.left() + 12
         avatar = self._images.avatar(
-            self._store.file(post.id, post.author.avatar_file), post.author.name, _AVATAR, ratio
+            self._store.file(post.key, post.author.avatar_file), post.author.name, _AVATAR, ratio
         )
         painter.drawPixmap(QPointF(left, strip.center().y() - _AVATAR / 2), avatar)
         text_left = left + _AVATAR + 9
         right = strip.right() - 12
 
         if entry.favorite:
-            pop = self._motion.value("pop", post.id, 1.0) if self._motion else 1.0
+            pop = self._motion.value("pop", post.key, 1.0) if self._motion else 1.0
             size = 15 * max(pop, 0.05)
             star = QRectF(right - 15 + (15 - size) / 2, strip.center().y() - size / 2, size, size)
             glyph = icons.pixmap("star_filled", TOKENS.favorite, 15)

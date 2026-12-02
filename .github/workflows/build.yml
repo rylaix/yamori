@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
-# Builds the AppImage and the source archive and signs their build provenance. Only
+# Builds the two AppImages and the source archive and signs their build provenance. Only
 # release.yml calls this workflow. Keeping the build in a reusable workflow isolates it from
 # the caller, and the provenance names this file as the builder: SLSA Build Level 3.
 # Verify a download with:
@@ -15,9 +15,9 @@ permissions:
 
 jobs:
   build:
-    name: Build AppImage and source archive
+    name: Build AppImages and source archive
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 45
     permissions:
       contents: read
       id-token: write
@@ -44,6 +44,10 @@ jobs:
         env:
           HOST_PYTHON: python
         run: ./packaging/appimage/build.sh
+      - name: Build the AppImage with the Pinterest window
+        env:
+          HOST_PYTHON: python
+        run: ./packaging/appimage/build.sh --pinterest
       - name: Build the source archive
         run: ./pack.sh
       - name: Checksums

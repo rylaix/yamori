@@ -25,12 +25,12 @@ def run(context: BootContext, argv: Sequence[str]) -> int:
     QApplication.setApplicationVersion(__version__)
     QApplication.setDesktopFileName("yamori")
     app = QApplication(list(argv))
-    configure_image_decoding()
     apply_theme(app)
     motion.install_button_feedback(app)
     motion.install_smooth_scrolling(app)
 
     services = AppServices.create(context)
+    configure_image_decoding(services.parser)
     log.info(
         "Yamori %s started (root=%s, sandboxed=%s)",
         __version__,

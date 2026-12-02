@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from yamori.domain.models import ArchivedPost, MediaItem, MediaKind, Post, TextLink
+from yamori.domain.models import ArchivedPost, MediaItem, MediaKind, Post, Source, TextLink
 from yamori.storage.media_store import MediaStore
 from yamori.ui import icons
 from yamori.ui.formatting import compact_number, duration, long_date, short_date
@@ -67,9 +67,15 @@ class SafeTextLabel(QLabel):
 
     link_requested = Signal(str)
 
-    def __init__(self, text: str, links: Sequence[TextLink], role: str = "body") -> None:
+    def __init__(
+        self,
+        text: str,
+        links: Sequence[TextLink],
+        role: str = "body",
+        source: Source = Source.X,
+    ) -> None:
         super().__init__()
-        self._rich = render_post_text(text, links, TOKENS.accent)
+        self._rich = render_post_text(text, links, TOKENS.accent, source)
         self.setTextFormat(Qt.TextFormat.RichText)
         self.setText(self._rich.html)
         self.setProperty("role", role)
@@ -208,6 +214,7 @@ class StatsRow(QWidget):
             ("heart", stats.likes, "Likes"),
             ("bookmark", stats.bookmarks, "Bookmarks"),
             ("eye", stats.views, "Views"),
+            ("star", stats.saves, "Saves"),
         ):
             if value is None:
                 continue
@@ -244,6 +251,8 @@ class ProfileHeader(QFrame):
             self.devicePixelRatioF(),
         )
         banner = _Banner(store.file(archived.id, author.banner_file), images, avatar)
+        site = "pinterest.com" if author.source is Source.PINTEREST else "x.com"
+        banner.avatar.setToolTip(f"Open profile on {site}")
         banner.avatar.clicked.connect(self.profile_requested)
         layout.addWidget(banner)
 
@@ -288,7 +297,6 @@ class _Banner(QWidget):
         self.setFixedHeight(self._image_height + _AVATAR // 2)
         self.avatar = AvatarButton(_AVATAR, ring=TOKENS.surface, parent=self)
         self.avatar.set_pixmap(avatar)
-        self.avatar.setToolTip("Open profile on x.com")
         self.avatar.move(18, self._image_height - _AVATAR // 2)
 
     def paintEvent(self, _: QPaintEvent) -> None:
@@ -310,6 +318,12 @@ class _Banner(QWidget):
             gradient.setColorAt(0, QColor(TOKENS.accent_soft))
             gradient.setColorAt(1, QColor(TOKENS.raised))
             painter.fillRect(area, gradient)
+
+
+def _board_link(post: Post) -> TextLink | None:
+    if post.board is None:
+        return None
+    return TextLink(url=post.board.url, display=post.board.name)
 
 
 def _centered(pixmap: QPixmap, area: QRectF) -> QRectF:
@@ -362,8 +376,14 @@ class PostCard(QFrame):
             reply = SafeTextLabel(f"Replying to @{post.reply_to}", (), role="muted")
             reply.link_requested.connect(self.link_requested)
             layout.addWidget(reply)
+        if post.title:
+            title = PlainLabel(post.title, "subtitle")
+            title.setWordWrap(True)
+            layout.addWidget(title)
         if post.text:
-            body = SafeTextLabel(post.text, post.links, role="" if nested else "body")
+            body = SafeTextLabel(
+                post.text, post.links, role="" if nested else "body", source=post.source
+            )
             body.link_requested.connect(self.link_requested)
             layout.addWidget(body)
 
@@ -387,6 +407,9 @@ class PostCard(QFrame):
             quoted.media_requested.connect(self.media_requested)
             layout.addWidget(quoted)
 
+        if post.website is not None or post.board is not None:
+            layout.addLayout(self._pin_details(post))
+
         if not nested:
             meta = QHBoxLayout()
             meta.setSpacing(8)
@@ -398,6 +421,27 @@ class PostCard(QFrame):
             meta.addStretch(1)
             layout.addLayout(meta)
             layout.addWidget(StatsRow(post))
+
+    def _pin_details(self, post: Post) -> QVBoxLayout:
+        """Where a pin was saved from and the board it was saved to, as plain link buttons."""
+        column = QVBoxLayout()
+        column.setSpacing(2)
+        for prefix, link in (
+            ("From", post.website),
+            ("Saved to", _board_link(post)),
+        ):
+            if link is None:
+                continue
+            row = QHBoxLayout()
+            row.setSpacing(6)
+            row.addWidget(PlainLabel(prefix, "muted"))
+            target = button_like_label(link.display, "handle")
+            target.setToolTip(link.url)
+            target.clicked.connect(lambda _=False, url=link.url: self.link_requested.emit(url))
+            row.addWidget(target)
+            row.addStretch(1)
+            column.addLayout(row)
+        return column
 
     def _compact_header(
         self, post: Post, folder_id: str, store: MediaStore, images: ImageCache

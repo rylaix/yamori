@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
 # Push a signed tag vX.Y.Z and this releases it:
-#   1. build.yml builds the AppImage and the source archive and signs their provenance;
+#   1. build.yml builds the AppImages and the source archive and signs their provenance;
 #   2. the publish job waits in the "release" environment until the maintainer approves it,
 #      then creates the GitHub release, with the tag's message as the release notes.
 # The build can't write anything; the publish job runs no build code. Actions are pinned to

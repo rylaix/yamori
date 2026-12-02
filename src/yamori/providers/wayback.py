@@ -16,14 +16,15 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from html.parser import HTMLParser
-from typing import Final
+from typing import Any, Final
 from urllib.parse import urlencode, urlsplit
 
 from yamori.domain.models import Author, MediaItem, MediaKind, Post
+from yamori.isolation.contract import IsolationError, Parser, TaskFailedError, load_json
 from yamori.net.http import (
     TWITTER_MEDIA_HOSTS,
     WAYBACK_HOST,
@@ -31,11 +32,20 @@ from yamori.net.http import (
     NetworkError,
     SafeHttpClient,
 )
-from yamori.providers.base import FetchedPost, PostUnavailableError, ProviderError, build_post
+from yamori.providers.base import (
+    PARSE_TIMEOUT_S,
+    FetchedPost,
+    PostUnavailableError,
+    ProviderError,
+    build_post,
+    checked_post,
+    run_parser,
+)
 
 _CDX_ENDPOINT: Final = f"https://{WAYBACK_HOST}/cdx/search/cdx"
 _HOSTS: Final = frozenset({WAYBACK_HOST})
 _MAX_SNAPSHOTS: Final = 4
+_MAX_META_KEYS: Final = 200
 _PAGE_LIMIT: Final = 4 << 20
 _RETRY_DELAYS_S: Final = (2.0, 6.0)  # the CDX API is often briefly "temporarily offline"
 _SNOWFLAKE_EPOCH_MS: Final = 1_288_834_974_657
@@ -64,8 +74,11 @@ class Snapshot:
 
 
 class WaybackProvider:
-    def __init__(self, http: SafeHttpClient, sleep: Callable[[float], None] = time.sleep) -> None:
+    def __init__(
+        self, http: SafeHttpClient, parser: Parser, sleep: Callable[[float], None] = time.sleep
+    ) -> None:
         self._http = http
+        self._parser = parser
         self._sleep = sleep
 
     @property
@@ -80,7 +93,7 @@ class WaybackProvider:
         for snapshot in snapshots[:_MAX_SNAPSHOTS]:
             try:
                 page = self._retrying(
-                    lambda s=snapshot: self._http.get_text(  # type: ignore[misc]
+                    lambda s=snapshot: self._http.get_bytes(  # type: ignore[misc]
                         s.replay_url(), allowed_hosts=_HOSTS, max_bytes=_PAGE_LIMIT
                     )
                 )
@@ -91,10 +104,20 @@ class WaybackProvider:
             except NetworkError as exc:
                 transient.append(str(exc))
                 continue
-            meta = read_page_meta(page)
-            if not describes_post(meta, post_id):
+            found = run_parser(
+                self._parser,
+                "wayback.page",
+                page,
+                {
+                    "post_id": post_id,
+                    "timestamp": snapshot.timestamp,
+                    "original": snapshot.original,
+                },
+            )
+            if found.get("post") is None:
                 continue
-            post = build_post(lambda m=meta, s=snapshot: post_from_meta(m, post_id, s))  # type: ignore[misc]
+            post = checked_post(found.get("post"))
+            meta = checked_meta(found.get("meta"))
             raw = {"wayback": {"snapshot": snapshot.replay_url(""), "meta": meta}}
             label = f"Wayback Machine (saved {snapshot.taken_at:%Y-%m-%d})"
             return FetchedPost(post=post, raw=raw, provider=label)
@@ -133,12 +156,25 @@ class WaybackProvider:
             ]
         )
         try:
-            rows = self._retrying(
-                lambda: self._http.get_json(f"{_CDX_ENDPOINT}?{query}", allowed_hosts=_HOSTS)
+            return self._retrying(
+                lambda: self._read_cdx(
+                    self._http.get_bytes(f"{_CDX_ENDPOINT}?{query}", allowed_hosts=_HOSTS)
+                )
             )
         except NetworkError as exc:
             raise ProviderError(f"Wayback Machine lookup failed: {exc}") from exc
-        return parse_cdx(rows)
+
+    def _read_cdx(self, body: bytes) -> list[Snapshot]:
+        try:
+            reply = self._parser.run("wayback.cdx", body, timeout=PARSE_TIMEOUT_S)
+        except TaskFailedError as exc:
+            if exc.kind == "json":  # the HTML "Temporarily Offline" page served in place of JSON
+                raise NetworkError(exc.message) from exc
+            raise ProviderError(exc.message) from exc
+        except IsolationError as exc:
+            raise ProviderError(str(exc)) from exc
+        rows = reply.meta.get("snapshots")
+        return valid_snapshots(rows if isinstance(rows, list) else [])
 
     def _retrying[T](self, request: Callable[[], T]) -> T:
         for delay in (*_RETRY_DELAYS_S, None):
@@ -162,8 +198,12 @@ def _is_transient(error: HttpStatusError) -> bool:
 def parse_cdx(rows: object) -> list[Snapshot]:
     if not isinstance(rows, list) or len(rows) < 2:
         return []
+    return valid_snapshots(rows[1:])  # the first row is the header
+
+
+def valid_snapshots(rows: Iterable[object]) -> list[Snapshot]:
     snapshots = []
-    for row in rows[1:]:  # the first row is the header
+    for row in rows:
         if (
             isinstance(row, list)
             and len(row) == 2
@@ -173,6 +213,32 @@ def parse_cdx(rows: object) -> list[Snapshot]:
         ):
             snapshots.append(Snapshot(row[0], row[1]))
     return snapshots
+
+
+def read_cdx(body: bytes) -> dict[str, Any]:
+    """The saved copies listed in a CDX response. Runs in a parser worker."""
+    return {"snapshots": [[s.timestamp, s.original] for s in parse_cdx(load_json(body))]}
+
+
+def read_page(body: bytes, post_id: str, snapshot: Snapshot) -> dict[str, Any]:
+    """The post recovered from a saved page, if the page is about it. Runs in a parser worker."""
+    meta = read_page_meta(body.decode("utf-8", errors="replace"))
+    if not describes_post(meta, post_id):
+        return {"post": None}
+    post = build_post(lambda: post_from_meta(meta, post_id, snapshot))
+    return {"post": post.model_dump(mode="json"), "meta": meta}
+
+
+def checked_meta(value: object) -> dict[str, list[str]]:
+    """Page metadata from a parser worker: string keys to lists of strings, nothing else."""
+    if not isinstance(value, dict) or len(value) > _MAX_META_KEYS + 1:
+        raise ProviderError("The parser process returned invalid page metadata")
+    meta: dict[str, list[str]] = {}
+    for key, values in value.items():
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise ProviderError("The parser process returned invalid page metadata")
+        meta[key] = values
+    return meta
 
 
 class _MetaCollector(HTMLParser):
@@ -190,7 +256,7 @@ class _MetaCollector(HTMLParser):
         values = dict(attrs)
         key = values.get("property") or values.get("name")
         content = values.get("content")
-        if key and content is not None and len(self.meta) < 200:
+        if key and content is not None and len(self.meta) < _MAX_META_KEYS:
             self.meta.setdefault(key.lower(), []).append(content)
 
     def handle_endtag(self, tag: str) -> None:

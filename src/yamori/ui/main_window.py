@@ -37,8 +37,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from yamori.browser import bridge
 from yamori.config import Settings
-from yamori.domain.links import PostLink, extract_post_links
+from yamori.domain.links import PostLink, extract_post_links, pin_link
 from yamori.domain.models import ArchivedPost
 from yamori.services.archiver import ArchiveOutcome, Archiver, needs_animation_upgrade
 from yamori.services.container import AppServices
@@ -46,6 +47,7 @@ from yamori.services.updates import Release, UpdateChecker
 from yamori.sources.telegram_export import DiscoveredLink, ExportFormatError, load_saved_messages
 from yamori.storage.repository import FolderNameError, LinkState
 from yamori.ui import icons, motion
+from yamori.ui.boards import BoardsDialog
 from yamori.ui.dialogs import PasteLinksDialog
 from yamori.ui.external import ExternalOpener
 from yamori.ui.formatting import file_size
@@ -55,6 +57,8 @@ from yamori.ui.media_viewer import MediaViewer
 from yamori.ui.pages.library import LibraryPage
 from yamori.ui.pages.queue import QueuePage
 from yamori.ui.pages.settings import SettingsPage
+from yamori.ui.pinterest import PinterestWindow
+from yamori.ui.pinterest import available as pinterest_available
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import StarfieldRail, Toast, ToastKind, UpdateBanner
 from yamori.ui.workers import ArchiveQueue, BackgroundRunner
@@ -65,6 +69,8 @@ _EXPORT_SUFFIXES: Final = frozenset({".json", ".html", ".htm"})
 _REFRESH_DEBOUNCE_MS: Final = 120
 _UPDATE_INTERVAL_MS: Final = 24 * 60 * 60 * 1000
 _FIRST_UPDATE_CHECK_MS: Final = 5000
+_BOARD_SYNC_MS: Final = 3 * 60 * 60 * 1000
+_FIRST_BOARD_SYNC_MS: Final = 60_000
 
 
 def _upgrade_one(archiver: Archiver, archived: ArchivedPost) -> str | None:
@@ -90,10 +96,17 @@ class MainWindow(QMainWindow):
         self._refresh_timer.setSingleShot(True)
         self._refresh_timer.setInterval(_REFRESH_DEBOUNCE_MS)
         self._refresh_timer.timeout.connect(self._refresh_queue)
-        self._updates = UpdateChecker(services.http)
+        self._updates = UpdateChecker(services.http, services.parser)
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(_UPDATE_INTERVAL_MS)
         self._update_timer.timeout.connect(self._check_updates)
+        self._pinterest = PinterestWindow(services.context.paths.runtime / "pinterest", self)
+        self._awaiting: set[str] = set()  # pins whose page the Pinterest window is fetching
+        self._checking: set[str] = set()  # followed boards the window is scrolling through
+        self._boards_dialog: BoardsDialog | None = None
+        self._board_timer = QTimer(self)
+        self._board_timer.setInterval(_BOARD_SYNC_MS)
+        self._board_timer.timeout.connect(self._check_boards)
 
         self.setWindowTitle("Yamori")
         self.setWindowIcon(QIcon(icons.brand(128)))
@@ -114,6 +127,9 @@ class MainWindow(QMainWindow):
         if services.settings.auto_archive:
             QTimer.singleShot(400, self._archive_pending)
         QTimer.singleShot(1200, self._upgrade_legacy_gifs)
+        if pinterest_available():
+            QTimer.singleShot(_FIRST_BOARD_SYNC_MS, self._check_boards)
+            self._board_timer.start()
         if services.settings.check_updates:
             QTimer.singleShot(_FIRST_UPDATE_CHECK_MS, self._check_updates)
             self._update_timer.start()
@@ -163,6 +179,8 @@ class MainWindow(QMainWindow):
             entry.setToolTip(f"{label} (Ctrl+{index + 1})")
             self._nav.addButton(entry, index)
             rail_layout.addWidget(entry, alignment=Qt.AlignmentFlag.AlignHCenter)
+        rail_layout.addSpacing(10)
+        rail_layout.addWidget(self._pinterest_button(), alignment=Qt.AlignmentFlag.AlignHCenter)
         rail_layout.addStretch(1)
         shield = QLabel()
         sandboxed = self._services.context.sandboxed
@@ -185,6 +203,22 @@ class MainWindow(QMainWindow):
         layout.addLayout(column, 1)
         self.setCentralWidget(root)
         return root
+
+    def _pinterest_button(self) -> QToolButton:
+        entry = QToolButton()
+        entry.setText("Pinterest")
+        entry.setIcon(icons.icon("pin", TOKENS.muted, active=TOKENS.text, size=22))
+        entry.setIconSize(QSize(22, 22))
+        entry.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        entry.setFixedSize(64, 60)
+        entry.setCursor(Qt.CursorShape.PointingHandCursor)
+        if pinterest_available():
+            entry.setToolTip("Browse Pinterest and save pins and boards")
+            entry.clicked.connect(self._pinterest.show)
+        else:
+            entry.setEnabled(False)
+            entry.setToolTip("This build of Yamori does not include the Pinterest window")
+        return entry
 
     def _connect(self) -> None:
         library = self._library
@@ -219,6 +253,22 @@ class MainWindow(QMainWindow):
         self._settings_page.reveal_data_requested.connect(
             lambda: self._opener.reveal_folder(self._services.context.paths.data)
         )
+
+        self._pinterest.pins_found.connect(self._on_pins_found)
+        self._pinterest.page_received.connect(self._on_pin_page)
+        self._pinterest.pins_missing.connect(self._on_pins_missing)
+        self._pinterest.follow_requested.connect(self._on_follow_board)
+        self._pinterest.board_checked.connect(self._on_board_checked)
+        self._queue_page.boards_requested.connect(self._show_boards)
+        self._pinterest.stopped.connect(self._on_pinterest_stopped)
+        self._pinterest.open_requested.connect(self._open_link)
+        self._pinterest.signed_out.connect(
+            lambda: self._toast.show_message(
+                "Signed out of Pinterest. The window's cookies and cache are deleted.",
+                ToastKind.SUCCESS,
+            )
+        )
+        self._pinterest.failed.connect(lambda text: self._toast.show_message(text, ToastKind.ERROR))
 
         self._queue.outcome.connect(self._on_outcome)
         self._queue.progress.connect(self._queue_page.set_progress)
@@ -264,7 +314,7 @@ class MainWindow(QMainWindow):
     def _import_export(self, path: Path) -> None:
         self._toast.show_message(f"Reading {path.name}…")
         self._io.submit(
-            lambda: load_saved_messages(path),
+            lambda: load_saved_messages(path, self._services.parser),
             self._on_export_loaded,
             self._on_import_failed,
         )
@@ -300,21 +350,192 @@ class MainWindow(QMainWindow):
         added = self._services.repository.enqueue(links, source)
         self._refresh_queue()
         if not found:
-            self._toast.show_message("No X post links found.", ToastKind.ERROR)
+            self._toast.show_message("No X post or Pinterest pin links found.", ToastKind.ERROR)
             return
         known = found - len(added)
         detail = f" ({known} already known)" if known else ""
         self._toast.show_message(
-            f"{len(added)} new post link{'s' * (len(added) != 1)} queued{detail}.",
+            f"{len(added)} new link{'s' * (len(added) != 1)} queued{detail}.",
             ToastKind.SUCCESS,
         )
         if added and self._services.settings.auto_archive:
-            self._queue.submit(added)
+            self._submit(added)
+
+    # -- Pinterest window --------------------------------------------------------------------
+
+    def _on_pins_found(self, found: bridge.PinsFound) -> None:
+        if not found.ids:
+            self._toast.show_message(
+                "Pinterest only shows these pins to signed-in visitors. Sign in to save them.",
+                ToastKind.ERROR,
+                6000,
+            )
+            return
+        links = [pin_link(pin_id) for pin_id in found.ids]
+        repository = self._services.repository
+        added = repository.enqueue(links, "pinterest")
+        known = {link.post_id for link in added}
+        revived = repository.revive(link.post_id for link in links if link.post_id not in known)
+        retry = {*known, *revived}
+        already = len(links) - len(retry)
+        detail = f" ({already} already in your library)" if already else ""
+        self._toast.show_message(
+            f"{len(retry)} pin{'s' * (len(retry) != 1)} queued{detail}.", ToastKind.SUCCESS
+        )
+        self._refresh_queue()
+        if retry and self._services.settings.auto_archive:
+            self._submit([link for link in links if link.post_id in retry])
+
+    def _submit(self, links: Iterable[PostLink]) -> None:
+        """Archive `links`; pins go through the Pinterest window if it may hold a sign-in.
+
+        Pinterest hides many pins from logged-out visitors (secret boards, mature content),
+        so a pin page fetched with the window's session reaches far more of them.
+        """
+        direct: list[PostLink] = []
+        via_window: list[PostLink] = []
+        use_window = pinterest_available() and self._pinterest.has_session
+        for link in links:
+            if (
+                use_window
+                and link.post_id.startswith("p")
+                and not self._queue.is_active(link.post_id)
+            ):
+                via_window.append(link)
+            else:
+                direct.append(link)
+        if direct:
+            self._queue.submit(direct)
+        fresh = [link.post_id for link in via_window if link.post_id not in self._awaiting]
+        if fresh:
+            self._awaiting.update(fresh)
+            self._pinterest.fetch([key.removeprefix("p") for key in fresh])
+
+    def _on_pins_missing(self, message: bridge.PinsMissing) -> None:
+        keys = [f"p{pin_id}" for pin_id in message.ids if f"p{pin_id}" in self._awaiting]
+        self._awaiting.difference_update(keys)
+        self._queue.submit(pin_link(key[1:]) for key in keys)  # try the public page instead
+
+    # -- followed boards ---------------------------------------------------------------------
+
+    def _check_boards(self) -> None:
+        boards = self._services.repository.boards()
+        if not boards or not pinterest_available():
+            return
+        if not self._pinterest.has_session:
+            for board in boards:
+                self._services.repository.record_board_error(
+                    board.id, "Sign in in the Pinterest window to sync this board"
+                )
+            self._refresh_boards()
+            return
+        for board in boards:
+            if board.url not in self._checking:
+                self._checking.add(board.url)
+                self._pinterest.scan(board.url)
+        self._refresh_boards()
+
+    def _on_follow_board(self, message: bridge.FollowBoard) -> None:
+        repository = self._services.repository
+        try:
+            board = repository.follow_board(message.url, message.name)
+        except FolderNameError as exc:
+            self._toast.show_message(str(exc), ToastKind.ERROR)
+            return
+        self._library.set_folders(repository.folders())
+        self._toast.show_message(
+            f"Following “{board.name}”. Its pins go into the folder of the same name.",
+            ToastKind.SUCCESS,
+        )
+        self._checking.add(board.url)
+        self._pinterest.scan(board.url)
+        self._refresh_boards()
+
+    def _on_board_checked(self, message: bridge.BoardScanned) -> None:
+        self._checking.discard(message.url)
+        repository = self._services.repository
+        board = next((b for b in repository.boards() if b.url == message.url), None)
+        if board is None:  # unfollowed meanwhile
+            return
+        if message.error and not message.ids:
+            repository.record_board_error(board.id, message.error)
+            self._refresh_boards()
+            return
+        keys = [f"p{pin_id}" for pin_id in message.ids]
+        new = repository.record_board_check(
+            board.id, keys, complete=message.complete and not message.error, name=message.name
+        )
+        if message.error:
+            repository.record_board_error(board.id, message.error)
+        if board.folder_id is not None:
+            repository.add_to_folder(board.folder_id, keys)  # pins already in the library
+            self._library.apply_entries(repository.entries(keys))
+        if new:
+            links = [pin_link(key[1:]) for key in new]
+            added = {link.post_id for link in repository.enqueue(links, "board")}
+            retry = added | set(repository.revive(key for key in new if key not in added))
+            self._submit([link for link in links if link.post_id in retry])
+            self._refresh_queue()
+            if retry and board.checked_at is not None:
+                self._toast.show_message(
+                    f"{len(retry)} new pin{'s' * (len(retry) != 1)} on “{board.name}”.",
+                    ToastKind.SUCCESS,
+                )
+        self._refresh_boards()
+
+    def _show_boards(self) -> None:
+        if self._boards_dialog is None:
+            dialog = BoardsDialog(self)
+            dialog.check_requested.connect(self._check_boards)
+            dialog.unfollow_requested.connect(self._unfollow_board)
+            dialog.open_requested.connect(self._pinterest.show)
+            self._boards_dialog = dialog
+        self._refresh_boards()
+        self._boards_dialog.show()
+        self._boards_dialog.raise_()
+
+    def _unfollow_board(self, board_id: int) -> None:
+        self._services.repository.unfollow_board(board_id)
+        self._refresh_boards()
+
+    def _refresh_boards(self) -> None:
+        if self._boards_dialog is not None:
+            self._boards_dialog.set_boards(
+                self._services.repository.boards(), checking=bool(self._checking)
+            )
+
+    def _on_pinterest_stopped(self) -> None:
+        if self._checking:
+            self._checking.clear()
+            self._refresh_boards()
+        if self._awaiting:
+            keys = sorted(self._awaiting)
+            self._awaiting.clear()
+            self._queue.submit(pin_link(key[1:]) for key in keys)
+
+    def _on_pin_page(self, message: bridge.PinPage) -> None:
+        """A pin page: one Yamori asked for, or one the user saved (even if deleted before)."""
+        link = pin_link(message.pin_id)
+        if link.post_id in self._awaiting:
+            self._awaiting.discard(link.post_id)
+            self._services.archiver.supply_page(link.post_id, message.page)
+            self._queue.submit([link])
+            return
+        repository = self._services.repository
+        if not repository.enqueue([link], "pinterest") and not repository.revive(
+            [link.post_id], deleted=True
+        ):
+            self._toast.show_message("This pin is already in your library.")
+            return
+        self._services.archiver.supply_page(link.post_id, message.page)
+        self._refresh_queue()
+        self._queue.submit([link])
+        self._toast.show_message("Saving the pin…")
 
     # -- archiving ---------------------------------------------------------------------------
 
     def _archive_pending(self) -> None:
-        self._queue.submit(self._services.repository.links_in(LinkState.PENDING))
+        self._submit(self._services.repository.links_in(LinkState.PENDING))
         self._refresh_queue()
 
     def _retry_failed(self) -> None:
@@ -325,8 +546,8 @@ class MainWindow(QMainWindow):
         repository = self._services.repository
         repository.requeue(post_ids)
         wanted = set(post_ids)
-        self._queue.submit(
-            link for link in repository.links_in(LinkState.PENDING) if link.post_id in wanted
+        self._submit(
+            [link for link in repository.links_in(LinkState.PENDING) if link.post_id in wanted]
         )
         self._refresh_queue()
 
@@ -338,7 +559,11 @@ class MainWindow(QMainWindow):
 
     def _on_outcome(self, outcome: ArchiveOutcome) -> None:
         if outcome.archived is not None:
-            self._library.apply_entries(self._services.repository.entries([outcome.post_id]))
+            key = outcome.archived.id  # differs from the link for pin.it short links
+            repository = self._services.repository
+            for folder_id in repository.board_folders(key):
+                repository.add_to_folder(folder_id, [key])
+            self._library.apply_entries(repository.entries([key]))
         self._refresh_timer.start()
 
     def _on_drained(self) -> None:
@@ -617,6 +842,7 @@ class MainWindow(QMainWindow):
         self._toast.reposition()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._pinterest.close()
         self._runner.shutdown()
         self._io.shutdown()
         self._images.loader.shutdown()

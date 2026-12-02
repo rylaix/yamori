@@ -42,6 +42,7 @@ class QueuePage(QWidget):
     retry_requested = Signal()
     remove_requested = Signal(list)
     requeue_requested = Signal(list)
+    boards_requested = Signal()
 
     def __init__(self) -> None:
         super().__init__()
@@ -61,8 +62,13 @@ class QueuePage(QWidget):
         header.addWidget(expanding())
         import_button = button("Import Telegram export", "import", "primary", "Ctrl+I")
         import_button.clicked.connect(self.import_requested)
-        paste = button("Paste links", "paste", None, "Paste text containing X links (Ctrl+V)")
+        paste = button(
+            "Paste links", "paste", None, "Paste text containing X or Pinterest links (Ctrl+V)"
+        )
         paste.clicked.connect(self.paste_requested)
+        boards = button("Pinterest boards", "pin", "ghost", "Boards you follow and their sync")
+        boards.clicked.connect(self.boards_requested)
+        header.addWidget(boards)
         header.addWidget(paste)
         header.addWidget(import_button)
         root.addLayout(header)

@@ -5,7 +5,9 @@
 appimage.py offset FILE                  where an AppImage's squashfs image starts
 appimage.py update-info FILE TEXT        write the update information into .upd_info
 appimage.py filter-lock LOCK OUT NAME... a copy of a hashed lockfile without NAME...
-appimage.py prune SITE_PACKAGES          drop the parts of PySide6 that Yamori never loads
+appimage.py prune SITE_PACKAGES [--pinterest]
+                                         drop the parts of PySide6 that Yamori never loads;
+                                         --pinterest keeps QtWebEngine for the Pinterest window
 """
 
 from __future__ import annotations
@@ -39,6 +41,12 @@ KEEP_PLUGINS: Final = frozenset(
     }
 )
 DROP_QT_DIRS: Final = ("qml", "translations", "resources", "libexec", "metatypes")
+# The Pinterest window: QtWebEngine with its helper process, its resource packs and the
+# Chromium locales it needs to show pages.
+WEBENGINE_MODULES: Final = frozenset({"QtWebEngineCore", "QtWebEngineWidgets"})
+WEBENGINE_QT_DIRS: Final = ("resources", "libexec")
+WEBENGINE_LOCALES: Final = "qtwebengine_locales"
+WEBENGINE_HELPER: Final = "QtWebEngineProcess"
 DROP_PYSIDE_DIRS: Final = ("doc", "glue", "include", "typesystems", "scripts", "examples")
 _DT_NEEDED: Final = 1
 _SHT_DYNAMIC: Final = 6
@@ -166,10 +174,17 @@ def _closure(roots: list[Path], by_name: dict[str, Path]) -> set[Path]:
     return needed
 
 
-def prune(site: Path) -> None:
+def prune(site: Path, *, webengine: bool = False) -> None:
     pyside = site / "PySide6"
     qt = pyside / "Qt"
     for name in DROP_QT_DIRS:
+        if webengine and name in WEBENGINE_QT_DIRS:
+            continue
+        if webengine and name == "translations":
+            for child in (qt / name).iterdir():
+                if child.name != WEBENGINE_LOCALES:
+                    _remove(child)
+            continue
         _remove(qt / name)
     for plugin_dir in (qt / "plugins").iterdir():
         if plugin_dir.name not in KEEP_PLUGINS:
@@ -183,10 +198,16 @@ def prune(site: Path) -> None:
     base = [p for p in pyside.glob("lib*.so*") if p.is_file()]
     base += [p for p in (site / "shiboken6").glob("*.so*") if p.is_file()]
     base += [p for p in (qt / "plugins").rglob("*.so") if p.is_file()]
+    if webengine:
+        # libexec also holds Qt's developer tools (rcc, uic, qmlcachegen and so on).
+        for child in (qt / "libexec").iterdir():
+            if child.name != WEBENGINE_HELPER:
+                _remove(child)
+        base.append(qt / "libexec" / WEBENGINE_HELPER)
 
     # A binding module imports the bindings of every Qt library it links against, so keep the
     # binding of each Qt library that ends up needed, until nothing new is pulled in.
-    modules = set(KEEP_MODULES)
+    modules = set(KEEP_MODULES) | (WEBENGINE_MODULES if webengine else set())
     while True:
         needed = _closure(base + [bindings[m] for m in modules if m in bindings], by_name)
         names = {p.name for p in needed} | {n for n, p in by_name.items() if p.resolve() in needed}
@@ -218,6 +239,8 @@ def main(argv: list[str]) -> int:
             filter_lock(Path(source), Path(target), {n.lower() for n in names})
         case ["prune", site]:
             prune(Path(site))
+        case ["prune", site, "--pinterest"]:
+            prune(Path(site), webengine=True)
         case _:
             print(__doc__, file=sys.stderr)
             return 2

@@ -1,29 +1,43 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
-"""Bounded, cached image decoding for local (already validated) files."""
+"""Cached image display. Decoding itself happens in a parser worker (yamori.isolation).
+
+The worker sends back raw pixels; they are only used after their dimensions and byte count
+check out, so the app itself never runs an image decoder on downloaded files.
+"""
 
 from __future__ import annotations
 
-import math
+import logging
 from collections import OrderedDict
+from collections.abc import Mapping
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Final
+from typing import Any, Final, TypeGuard
 
 from PySide6.QtCore import QObject, QRectF, QRunnable, QSize, Qt, QThreadPool, Signal
 from PySide6.QtGui import (
     QColor,
     QFont,
     QImage,
-    QImageIOHandler,
     QImageReader,
     QPainter,
     QPainterPath,
     QPixmap,
 )
 
+from yamori.isolation.contract import IsolationError, Parser, TaskFailedError
 from yamori.ui.theme import TOKENS
 
+log = logging.getLogger(__name__)
+
 _DECODE_LIMIT_MB: Final = 256
+_MAX_FILE_BYTES: Final = 64 << 20
+_MAX_SIDE: Final = 16384
+_MAX_FRAMES: Final = 2000
+_DECODE_TIMEOUT_S: Final = 15.0
+_FRAMES_TIMEOUT_S: Final = 60.0
+_PIXEL_FORMAT: Final = QImage.Format.Format_ARGB32_Premultiplied
 _AVATAR_COLORS: Final = (
     "#c9895a",
     "#9b7fd1",
@@ -34,46 +48,117 @@ _AVATAR_COLORS: Final = (
     "#c86b6b",
 )
 
+_decoder: Parser | None = None
 
-def configure_image_decoding() -> None:
-    """Cap the memory a single image may claim, so a decompression bomb fails instead."""
+
+@dataclass(frozen=True, slots=True)
+class Frames:
+    """A decoded animation: frames of one size, and how long each one shows, in ms."""
+
+    images: tuple[QImage, ...]
+    delays: tuple[int, ...]
+
+
+def configure_image_decoding(decoder: Parser) -> None:
+    """Send image decoding to `decoder`, and cap the memory of the app's own icons."""
+    global _decoder  # set once at start-up, read from any thread
+    _decoder = decoder
     QImageReader.setAllocationLimit(_DECODE_LIMIT_MB)
 
 
 def decode(path: Path, max_side: int) -> QImage | None:
-    reader = QImageReader(str(path))
-    reader.setDecideFormatFromContent(True)
-    reader.setAutoTransform(True)
-    size = reader.size()
-    if size.isValid() and max(size.width(), size.height()) > max_side:
-        reader.setScaledSize(size.scaled(max_side, max_side, Qt.AspectRatioMode.KeepAspectRatio))
-    image = reader.read()
-    return None if image.isNull() else image
+    """`path` scaled down so its longer side is at most `max_side`."""
+    reply = _decode(path, "image.decode", {"max_side": max_side}, _DECODE_TIMEOUT_S)
+    if reply is None:
+        return None
+    return _image(reply[0], reply[1], max_side, max_side)
 
 
 def decode_covering(path: Path, target: QSize) -> QImage | None:
-    """Decode `path` at (about) the smallest size that still covers `target`.
+    """Decode `path` at (about) the smallest size that still covers `target`."""
+    if target.isEmpty():
+        return None
+    args = {"width": target.width(), "height": target.height()}
+    reply = _decode(path, "image.cover", args, _DECODE_TIMEOUT_S)
+    if reply is None:
+        return None
+    return _image(reply[0], reply[1], _MAX_SIDE, _MAX_SIDE)
 
-    The reader scales while decoding (JPEG decodes straight to a fraction of its size), so a
-    4000 px photo shown as a 240 px tile never exists in memory at full size.
-    """
-    reader = QImageReader(str(path))
-    reader.setDecideFormatFromContent(True)
-    reader.setAutoTransform(True)
-    size = reader.size()
-    if size.isValid() and not size.isEmpty() and not target.isEmpty():
-        if reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90:
-            size.transpose()
-        scale = max(target.width() / size.width(), target.height() / size.height())
-        if scale < 1.0:
-            scaled = QSize(
-                max(1, math.ceil(size.width() * scale)), max(1, math.ceil(size.height() * scale))
-            )
-            if reader.transformation() & QImageIOHandler.Transformation.TransformationRotate90:
-                scaled.transpose()
-            reader.setScaledSize(scaled)
-    image = reader.read()
-    return None if image.isNull() else image
+
+def decode_frames(path: Path, max_side: int, budget: int) -> Frames | None:
+    """Every frame of an animated image, scaled to fit `max_side` and `budget` bytes."""
+    args = {"max_side": max_side, "budget": budget}
+    reply = _decode(path, "image.frames", args, _FRAMES_TIMEOUT_S)
+    if reply is None:
+        return None
+    meta, data = reply
+    width, height, delays = meta.get("width"), meta.get("height"), meta.get("delays")
+    if (
+        not _dimension(width, max_side)
+        or not _dimension(height, max_side)
+        or not isinstance(delays, list)
+        or not 1 <= len(delays) <= _MAX_FRAMES
+        or not all(_is_int(delay) for delay in delays)
+        or len(data) != len(delays) * width * height * 4
+        or len(data) > budget
+    ):
+        log.warning("Ignoring a malformed animation from the parser process")
+        return None
+    frame_bytes = width * height * 4
+    images = tuple(
+        _wrap(data[start : start + frame_bytes], width, height)
+        for start in range(0, len(data), frame_bytes)
+    )
+    # Like browsers: a delay of 10 ms or less means "as fast as possible", shown as 100 ms.
+    return Frames(images, tuple(100 if d <= 10 else min(d, 10_000) for d in delays))
+
+
+def _decode(
+    path: Path, task: str, args: Mapping[str, Any], timeout: float
+) -> tuple[Mapping[str, Any], bytes] | None:
+    if _decoder is None:
+        raise RuntimeError("configure_image_decoding() was not called")
+    try:
+        with path.open("rb") as handle:
+            data = handle.read(_MAX_FILE_BYTES + 1)
+    except OSError:
+        return None
+    if len(data) > _MAX_FILE_BYTES:
+        return None
+    try:
+        reply = _decoder.run(task, data, args=args, timeout=timeout)
+    except TaskFailedError:
+        return None  # not a readable image: shown as missing
+    except IsolationError as exc:
+        log.warning("Could not decode %s: %s", path.name, exc)
+        return None
+    return reply.meta, reply.payload
+
+
+def _image(meta: Mapping[str, Any], data: bytes, max_width: int, max_height: int) -> QImage | None:
+    width, height = meta.get("width"), meta.get("height")
+    if (
+        not _dimension(width, max_width)
+        or not _dimension(height, max_height)
+        or len(data) != width * height * 4
+        or len(data) > _DECODE_LIMIT_MB << 20
+    ):
+        log.warning("Ignoring a malformed image from the parser process")
+        return None
+    return _wrap(data, width, height)
+
+
+def _wrap(data: bytes, width: int, height: int) -> QImage:
+    # QImage would only borrow the buffer; copy() gives it pixels of its own.
+    return QImage(data, width, height, width * 4, _PIXEL_FORMAT).copy()
+
+
+def _dimension(value: object, limit: int) -> TypeGuard[int]:
+    return _is_int(value) and 1 <= value <= limit
+
+
+def _is_int(value: object) -> TypeGuard[int]:
+    return isinstance(value, int) and not isinstance(value, bool)
 
 
 def stepped(size: QSize, step: int = 16) -> QSize:

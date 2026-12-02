@@ -37,6 +37,7 @@ ignore = ["S101"]
 "tests/**" = ["S", "N802"]
 # Qt virtual overrides (paintEvent, rowCount, ...) must keep Qt's camelCase names.
 "src/yamori/ui/**" = ["N802"]
+"src/yamori/browser/window.py" = ["N802"]
 "src/yamori/ui/icons.py" = ["E501"]  # inline SVG path data
 
 [tool.mypy]

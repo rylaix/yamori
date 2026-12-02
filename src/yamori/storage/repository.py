@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import threading
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -71,6 +71,20 @@ class Folder:
     name: str
 
 
+@dataclass(frozen=True, slots=True)
+class BoardRecord:
+    """A followed Pinterest board."""
+
+    id: int
+    url: str
+    name: str
+    folder_id: int | None
+    checked_at: datetime | None
+    error: str | None
+    pins: int
+    removed: int
+
+
 class FolderNameError(ValueError):
     """Empty, too long, or already used folder name."""
 
@@ -114,6 +128,28 @@ CREATE TABLE folder_posts (
     PRIMARY KEY (folder_id, post_id)
 ) STRICT;
 CREATE INDEX folder_posts_post ON folder_posts(post_id);
+""",
+    """
+CREATE TABLE boards (
+    id          INTEGER PRIMARY KEY,
+    url         TEXT NOT NULL UNIQUE,
+    name        TEXT NOT NULL,
+    folder_id   INTEGER REFERENCES folders(id) ON DELETE SET NULL,
+    followed_at TEXT NOT NULL,
+    checked_at  TEXT,
+    error       TEXT
+) STRICT;
+
+-- Every pin seen on a followed board. removed_at is set once a full check no longer finds
+-- the pin there; the archived copy is kept.
+CREATE TABLE board_pins (
+    board_id   INTEGER NOT NULL REFERENCES boards(id) ON DELETE CASCADE,
+    post_id    TEXT NOT NULL,
+    seen_at    TEXT NOT NULL,
+    removed_at TEXT,
+    PRIMARY KEY (board_id, post_id)
+) STRICT;
+CREATE INDEX board_pins_post ON board_pins(post_id);
 """,
 )
 
@@ -204,6 +240,42 @@ class Repository:
                 (state, error, _now(), state, post_id),
             )
 
+    def adopt_alias(self, alias: str, key: str) -> bool:
+        """Record that the link `alias` (a pin.it short link) leads to the post `key`.
+
+        Returns False if the user deleted that post earlier, so it must not come back.
+        """
+        now = _now()
+        with self._transaction() as db:
+            row = db.execute("SELECT state FROM links WHERE post_id = ?", (key,)).fetchone()
+            if row is not None and row["state"] == LinkState.DISMISSED:
+                return False
+            source = db.execute("SELECT source FROM links WHERE post_id = ?", (alias,)).fetchone()
+            db.execute(
+                "INSERT OR IGNORE INTO links"
+                " (post_id, handle, source, state, discovered_at, updated_at)"
+                " VALUES (?, NULL, ?, ?, ?, ?)",
+                (key, source["source"] if source else "link", LinkState.PENDING, now, now),
+            )
+        return True
+
+    def revive(self, post_ids: Iterable[str], *, deleted: bool = False) -> list[str]:
+        """Set failed (and, with `deleted`, deleted) links back to pending; return those."""
+        states = [LinkState.FAILED, LinkState.UNAVAILABLE] + [LinkState.DISMISSED] * deleted
+        marks = ", ".join("?" for _ in states)
+        revived: list[str] = []
+        now = _now()
+        with self._transaction() as db:
+            for pid in post_ids:
+                cursor = db.execute(
+                    "UPDATE links SET state = 'pending', error = NULL, updated_at = ?"  # noqa: S608
+                    f" WHERE post_id = ? AND state IN ({marks})",
+                    (now, pid, *states),
+                )
+                if cursor.rowcount:
+                    revived.append(pid)
+        return revived
+
     def requeue(self, post_ids: Iterable[str]) -> None:
         with self._transaction() as db:
             db.executemany(
@@ -283,6 +355,123 @@ class Repository:
                 "UPDATE posts SET favorite = ? WHERE post_id = ?",
                 [(int(favorite), pid) for pid in post_ids],
             )
+
+    # -- followed Pinterest boards ---------------------------------------------------------
+
+    def follow_board(self, url: str, name: str) -> BoardRecord:
+        """Follow a board, with a folder of the same name (an existing one is reused)."""
+        clean = _folder_name(name)
+        with self._transaction() as db:
+            db.execute(
+                "INSERT OR IGNORE INTO folders (name, created_at) VALUES (?, ?)", (clean, _now())
+            )
+            (folder_id,) = db.execute(
+                "SELECT id FROM folders WHERE name = ? COLLATE NOCASE", (clean,)
+            ).fetchone()
+            db.execute(
+                "INSERT INTO boards (url, name, folder_id, followed_at) VALUES (?, ?, ?, ?)"
+                " ON CONFLICT (url) DO UPDATE SET"
+                " folder_id = coalesce(boards.folder_id, excluded.folder_id)",
+                (url, clean, folder_id, _now()),
+            )
+        return next(b for b in self.boards() if b.url == url)
+
+    def boards(self) -> list[BoardRecord]:
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT b.*,"
+                " (SELECT count(*) FROM board_pins p WHERE p.board_id = b.id) AS pins,"
+                " (SELECT count(*) FROM board_pins p WHERE p.board_id = b.id"
+                "  AND p.removed_at IS NOT NULL) AS removed"
+                " FROM boards b ORDER BY b.name COLLATE NOCASE"
+            ).fetchall()
+        return [
+            BoardRecord(
+                id=row["id"],
+                url=row["url"],
+                name=row["name"],
+                folder_id=row["folder_id"],
+                checked_at=datetime.fromisoformat(row["checked_at"]) if row["checked_at"] else None,
+                error=row["error"],
+                pins=row["pins"],
+                removed=row["removed"],
+            )
+            for row in rows
+        ]
+
+    def unfollow_board(self, board_id: int) -> None:
+        """Stop following; the folder and the archived pins stay."""
+        with self._transaction() as db:
+            db.execute("DELETE FROM boards WHERE id = ?", (board_id,))
+
+    def record_board_check(
+        self, board_id: int, keys: Sequence[str], *, complete: bool, name: str = ""
+    ) -> list[str]:
+        """Store what a check found on a board; return the pins it had not shown before.
+
+        Pins that come back after being removed count as present again. Only a complete
+        check, one that reached the end of the board, can tell that a pin was removed.
+        """
+        now = _now()
+        with self._transaction() as db:
+            known = {
+                row["post_id"]: row["removed_at"]
+                for row in db.execute(
+                    "SELECT post_id, removed_at FROM board_pins WHERE board_id = ?", (board_id,)
+                )
+            }
+            new = [key for key in dict.fromkeys(keys) if key not in known]
+            db.executemany(
+                "INSERT INTO board_pins (board_id, post_id, seen_at) VALUES (?, ?, ?)",
+                [(board_id, key, now) for key in new],
+            )
+            db.executemany(
+                "UPDATE board_pins SET removed_at = NULL WHERE board_id = ? AND post_id = ?",
+                [(board_id, key) for key in keys if known.get(key)],
+            )
+            if complete:
+                present = set(keys)
+                db.executemany(
+                    "UPDATE board_pins SET removed_at = ? WHERE board_id = ? AND post_id = ?",
+                    [
+                        (now, board_id, key)
+                        for key, removed in known.items()
+                        if removed is None and key not in present
+                    ],
+                )
+            db.execute(
+                "UPDATE boards SET checked_at = ?, error = NULL,"
+                " name = CASE WHEN ? = '' THEN name ELSE ? END WHERE id = ?",
+                (now, name, name, board_id),
+            )
+        return new
+
+    def record_board_error(self, board_id: int, error: str) -> None:
+        with self._transaction() as db:
+            db.execute(
+                "UPDATE boards SET checked_at = ?, error = ? WHERE id = ?",
+                (_now(), error, board_id),
+            )
+
+    def board_folders(self, post_id: str) -> list[int]:
+        """Folders of the followed boards this pin was seen on."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT DISTINCT b.folder_id FROM board_pins p JOIN boards b ON b.id = p.board_id"
+                " WHERE p.post_id = ? AND b.folder_id IS NOT NULL",
+                (post_id,),
+            ).fetchall()
+        return [row["folder_id"] for row in rows]
+
+    def removed_from_boards(self, post_id: str) -> list[str]:
+        """Names of the followed boards this pin was removed from on Pinterest."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT b.name FROM board_pins p JOIN boards b ON b.id = p.board_id"
+                " WHERE p.post_id = ? AND p.removed_at IS NOT NULL ORDER BY b.name",
+                (post_id,),
+            ).fetchall()
+        return [row["name"] for row in rows]
 
     def folders(self) -> list[Folder]:
         with self._lock:

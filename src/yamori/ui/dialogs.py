@@ -11,11 +11,11 @@ from yamori.ui.widgets import PlainLabel, button, expanding
 
 
 class PasteLinksDialog(QDialog):
-    """Free-form text in, X post links out. Nothing pasted here is ever executed or opened."""
+    """Free-form text in, post and pin links out. Nothing pasted here is ever executed or opened."""
 
     def __init__(self, initial: str = "", parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Add X links")
+        self.setWindowTitle("Add links")
         self.setMinimumSize(560, 360)
         self.links: list[PostLink] = []
 
@@ -24,10 +24,12 @@ class PasteLinksDialog(QDialog):
         root.setSpacing(12)
         root.addWidget(PlainLabel("Paste links", "subtitle"))
         root.addWidget(
-            PlainLabel("Paste any text. Yamori picks out x.com / twitter.com post links.", "muted")
+            PlainLabel("Paste any text. Yamori picks out X posts and Pinterest pins.", "muted")
         )
         self._editor = QPlainTextEdit(initial)
-        self._editor.setPlaceholderText("https://x.com/someone/status/1234567890…")
+        self._editor.setPlaceholderText(
+            "https://x.com/someone/status/1234567890…\nhttps://www.pinterest.com/pin/1234567890/…"
+        )
         self._editor.textChanged.connect(self._reparse)
         root.addWidget(self._editor, 1)
 
@@ -47,5 +49,5 @@ class PasteLinksDialog(QDialog):
     def _reparse(self) -> None:
         self.links = extract_post_links(self._editor.toPlainText())
         count = len(self.links)
-        self._status.setText(f"{count} post link{'s' * (count != 1)} found")
+        self._status.setText(f"{count} link{'s' * (count != 1)} found")
         self._add.setEnabled(count > 0)

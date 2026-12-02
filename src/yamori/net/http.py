@@ -10,25 +10,26 @@ variables), so the only state it uses is what the caller passes in.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Final
 from urllib.parse import urljoin, urlsplit
 
 import httpx
 
 TWITTER_MEDIA_HOSTS: Final = frozenset({"pbs.twimg.com", "video.twimg.com"})
+PINTEREST_MEDIA_HOSTS: Final = frozenset({"i.pinimg.com", "v1.pinimg.com"})
 WAYBACK_HOST: Final = "web.archive.org"
-# Media may come from X's CDN or, for posts recovered from the Wayback Machine, from its copy.
-MEDIA_HOSTS: Final = TWITTER_MEDIA_HOSTS | {WAYBACK_HOST}
+# Media comes from X's or Pinterest's CDN or, for posts recovered from the Wayback Machine,
+# from its copy.
+MEDIA_HOSTS: Final = TWITTER_MEDIA_HOSTS | PINTEREST_MEDIA_HOSTS | {WAYBACK_HOST}
 
 _USER_AGENT: Final = "Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Gecko/20100101 Firefox/140.0"
 _MAX_REDIRECTS: Final = 4
 _CHUNK: Final = 1 << 16
-_JSON_LIMIT: Final = 8 << 20
+_RESPONSE_LIMIT: Final = 8 << 20
 
 
 class NetworkError(Exception):
@@ -72,42 +73,22 @@ class SafeHttpClient:
     def __exit__(self, *_: object) -> None:
         self.close()
 
-    def get_json(
+    def get_bytes(
         self,
         url: str,
         *,
         allowed_hosts: Collection[str],
         params: dict[str, str] | None = None,
-        max_bytes: int = _JSON_LIMIT,
-    ) -> Any:
+        max_bytes: int = _RESPONSE_LIMIT,
+    ) -> bytes:
+        """The response body, unparsed: a parser worker reads it (see yamori.isolation)."""
         if params:
             url = str(httpx.URL(url, params=params))
         buffer = bytearray()
         with self._open(url, allowed_hosts) as response:
             for chunk in _bounded_chunks(response, max_bytes):
                 buffer += chunk
-        if not buffer.strip():
-            return None
-        try:
-            return json.loads(buffer)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise NetworkError("Response was not valid JSON") from exc
-
-    def get_text(
-        self,
-        url: str,
-        *,
-        allowed_hosts: Collection[str],
-        params: dict[str, str] | None = None,
-        max_bytes: int = _JSON_LIMIT,
-    ) -> str:
-        if params:
-            url = str(httpx.URL(url, params=params))
-        buffer = bytearray()
-        with self._open(url, allowed_hosts) as response:
-            for chunk in _bounded_chunks(response, max_bytes):
-                buffer += chunk
-        return buffer.decode("utf-8", errors="replace")
+        return bytes(buffer)
 
     def download(
         self, url: str, destination: Path, *, allowed_hosts: Collection[str], max_bytes: int
