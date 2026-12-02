@@ -2,9 +2,9 @@
 # Copyright (C) 2026 Rylaix
 """Entry point of the browser process, started by Yamori with the window's storage folder.
 
-Yamori talks to this process over its standard input (show, quit, fetch) and reads messages from
-its standard output (see `bridge`). Chromium's own sandbox stays on: any setting that
-would turn it off is removed before QtWebEngine starts.
+Yamori talks to this process over its standard input (show, quit, fetch, scan) and reads
+messages from its standard output (see `bridge`). Chromium's own sandbox stays on: any
+setting that would turn it off is removed before QtWebEngine starts.
 """
 
 from __future__ import annotations
@@ -40,9 +40,10 @@ def _harden_environment() -> None:
 
 
 def main(storage: str, background: bool = False) -> int:
-    # Ctrl+C in Yamori's terminal reaches this process too. Leave it to Yamori: when Yamori
-    # goes, standard input closes and the window quits cleanly. Caught here instead, the
-    # interrupt lands in whatever Python code runs next and can leave the process hanging.
+    # Ctrl+C in Yamori's terminal reaches this process too. Yamori decides when the window
+    # ends: once it exits, standard input closes and the window quits cleanly. A
+    # KeyboardInterrupt raised here could instead fire inside the stdin handler and leave
+    # the process running.
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     _harden_environment()
     from PySide6.QtCore import QSocketNotifier

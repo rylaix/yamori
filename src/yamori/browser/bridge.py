@@ -4,7 +4,8 @@
 
 The window writes one message per line to its standard output; everything else it prints is
 ignored. Yamori treats the window as untrusted: each message is size-checked and validated
-here, and only pin IDs, a pin page, a link to open or a "signed out" notice can get through.
+here. What can get through is pin IDs, a pin page, the pins found on a board, a board to
+follow, a link to open and a "signed out" notice.
 Cookies, passwords and anything else from the browser have no message type at all.
 """
 
@@ -160,7 +161,7 @@ def fetch_command(ids: tuple[str, ...] | list[str]) -> bytes:
 
 
 def parse_command(line: bytes) -> tuple[str, tuple[str, ...]] | None:
-    """A command line read by the window: show, quit, or fetch with pin IDs."""
+    """A command line read by the window: show, quit, fetch with pin IDs, or scan a board."""
     words = line.decode("ascii", errors="replace").split()
     if not words:
         return None
