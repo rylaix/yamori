@@ -2,10 +2,10 @@
 Type=Application
 Name=Yamori
 GenericName=Post archiver
-Comment=The posts you saved, kept offline
+Comment=The posts and pins you saved, kept offline
 Exec=yamori
 Icon=yamori
 Terminal=false
 Categories=Network;Utility;
-Keywords=archive;x;twitter;telegram;offline;
+Keywords=archive;x;twitter;pinterest;telegram;offline;
 StartupWMClass=yamori

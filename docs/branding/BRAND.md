@@ -14,9 +14,9 @@ guide, keeping watch over your archive.
 README's line "Lunari keeps watch" made into a word, and it shares 夜 with Yozakura (夜桜).
 *Yamori* is also the gecko (守宮), a lucky creature in Japan that guards the house.
 
-The name says nothing about any one site, so new sources (Pinterest is next) fit without
-another rename. The Japanese tag follows rylaix.com's habit of a pink kanji accent beside a
-title. Brand row: `RYLAIX // TOOLS 宇宙`.
+The name says nothing about any one site, so new sources (Pinterest was the first) fit
+without another rename. The Japanese tag follows rylaix.com's habit of a pink kanji accent
+beside a title. Brand row: `RYLAIX // TOOLS 宇宙`.
 
 ## Mark
 

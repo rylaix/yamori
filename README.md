@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/branding/readme/hero.png" alt="Yamori 夜守, a Rylaix tool: the posts you saved, kept offline. Sandboxed. No account. Lunari keeps watch. Lunari sits on a rooftop under a violet night sky, looking out over the city." width="100%">
+  <img src="docs/branding/readme/hero.png" alt="Yamori 夜守, a Rylaix tool: the posts and pins you saved, kept offline. Sandboxed. No account needed. Lunari keeps watch. Lunari sits on a rooftop under a violet night sky, looking out over the city." width="100%">
 </p>
 
 <p align="center">
@@ -26,12 +26,13 @@ age-gated. Yamori takes every link you saved, downloads the full post (text, eve
 and GIF at full quality, author, quoted posts) and keeps it on your disk, where nobody can take
 it back.
 
-You don't log in anywhere. Paste the links, or give Yamori the `.json` file Telegram Desktop
-exports for you; it reads the links and nothing else. It archives X posts today, and Pinterest
-is next.
+You don't need an account anywhere. Paste the links, or give Yamori the `.json` file Telegram
+Desktop exports for you; it reads the links and nothing else. It archives X posts and Pinterest
+pins, and you can browse Pinterest inside Yamori, where every pin gets a save button and a
+followed board stays in sync with a folder of its own.
 
 <p align="center">
-  <img src="docs/branding/readme/lunari.png" alt="Lunari at her desk, chin on her hand, smiling at a glowing monitor. Her speech bubble: Hi! I live in the corner of rylaix.com, and here I watch over your archive. Paste me a few links, or give me the .json file Telegram makes for you. I never need your password. I keep every post. No take-backs." width="100%">
+  <img src="docs/branding/readme/lunari.png" alt="Lunari at her desk, chin on her hand, smiling at a glowing monitor. Her speech bubble: Hi! I live in the corner of rylaix.com, and here I watch over your archive. Paste me links, hand me Telegram's .json, or save pins straight from Pinterest. I never need your password. I keep every post. No take-backs." width="100%">
 </p>
 
 <br>
@@ -39,7 +40,7 @@ is next.
 <img src="docs/branding/readme/h-what.png" alt="01 · What it does" width="100%">
 
 <p align="center">
-  <img src="docs/branding/readme/features.png" alt="Six features: Links in, nothing else (paste links, or give it the .json Telegram makes for you; no login, no password). The whole post (photos, video and GIFs at full quality, text, author and quotes). Rescues the vanished (FxTwitter, then the Wayback Machine). A library to browse (grid, search, favourites, folders, lightbox, player). Sandboxed and account-free. Feels alive (spring physics, inertial scrolling, the Yozakura theme)." width="100%">
+  <img src="docs/branding/readme/features.png" alt="Six features: Links in, nothing else (paste X and Pinterest links, or give it the .json Telegram makes; no account needed). The whole post (photos, video and GIFs at full quality, text, author and quotes). Rescues the vanished (FxTwitter, then the Wayback Machine; removed pins stay yours). A library to browse (grid, search, favourites, folders, lightbox, player). Sandboxed, no account needed (no passwords, no keys). Feels alive (spring physics, inertial scrolling, the Yozakura theme)." width="100%">
 </p>
 
 <details>
@@ -47,11 +48,17 @@ is next.
 <br>
 
 - Paste links (Ctrl+V), drop text on the window, or import Telegram Desktop's *Export chat
-  history* file. Every X link found is queued.
+  history* file. Every X and Pinterest link found is queued.
 - Each post is archived whole: photos, videos, GIFs (saved as animated WebP), text, links,
   author, avatar, banner, bio and quoted posts. A post's folder stays readable without Yamori.
 - If X won't serve a post anonymously, Yamori asks FxTwitter. If the post is gone, it checks
   whether the Wayback Machine kept a copy.
+- Pins keep their title, description, pinner, board, the website they were saved from, and
+  the original picture, every picture of a multi-picture pin, or the video.
+- The Pinterest window shows Pinterest's own site with a *Save to Yamori* button on every pin.
+  *Save all here* collects a whole feed or board, and *Follow board* keeps a board in a folder
+  of the same name, checked when Yamori starts and every three hours. Pins removed from the
+  board on Pinterest stay in your library.
 - The library has a media-first grid, full-text search, photo, video and text filters,
   favourites, folders, batch actions, a lightbox and a video player.
 - The grid reflows from one column to six, the folders panel tucks away, and on narrow windows
@@ -119,11 +126,12 @@ for the sandbox, `bwrap` (package `bubblewrap`).
 <img src="docs/branding/readme/h-telegram.png" alt="04 · Getting your links in" width="100%">
 
 <p align="center">
-  <img src="docs/branding/readme/ways-in.png" alt="Two ways in. Way 01, paste links: copy X links from anywhere and press Ctrl+V, or drop text on the window. Way 02, one .json file: Telegram Desktop exports your Saved Messages to a file you keep, and Yamori takes the post links from it and ignores the rest. Never asked for: phone number, password, login code, Telegram session, X account, cookies. Lunari: Just links. Keep your secrets." width="100%">
+  <img src="docs/branding/readme/ways-in.png" alt="Three ways in. Way 01, paste links: copy X or Pinterest links from anywhere and press Ctrl+V, or drop text on the window. Way 02, one .json file: Telegram Desktop exports your Saved Messages to a file you keep, and Yamori takes the post links and ignores the rest. Way 03, browse Pinterest: Pinterest opens inside Yamori with a save button on every pin, and a followed board stays in sync. Never asked for: phone number, password, login code, Telegram session, X account, cookies. Lunari: Just links. Keep your secrets." width="100%">
 </p>
 
-The quickest way in is to paste. Copy X links from anywhere, press Ctrl+V in Yamori or drop the
-text on its window, and every post link in it joins the queue.
+The quickest way in is to paste. Copy X or Pinterest links from anywhere (`pin.it` short links
+too), press Ctrl+V in Yamori or drop the text on its window, and every post and pin link in it
+joins the queue.
 
 If your links live in Telegram, export them once:
 
@@ -150,6 +158,29 @@ Yamori reads an export because Telegram's local database is encrypted with your 
 and opening it would mean holding your session. The export works the same for the native
 package, Flatpak, AppImage and Snap.
 
+### Browsing Pinterest
+
+The **Pinterest** button on the left opens Pinterest's own site in a window of its own.
+Hover a pin and press **Save to Yamori**, or use **Save all here** on a feed or board and
+**Follow board** to keep a board in sync. Followed boards are listed under **Pinterest boards**
+on the Queue page, with a **Check now** button.
+
+Public pins work without signing in. Pinterest hides many pins from logged-out visitors,
+though, including secret boards, so the window lets you sign in to Pinterest if you want to:
+
+- You sign in on Pinterest's own page. Your password and session stay between that window
+  and Pinterest; Yamori never reads them, and they are never sent anywhere else.
+- The window runs in a separate process with Chromium's sandbox on, and can only reach
+  Pinterest, its picture hosts and the Google, Apple and Facebook sign-in pages. Pinterest's
+  tracking hosts are blocked, and the request counter lists every site it talked to.
+- Yamori only accepts a few kinds of message from the window, each checked before use: pin
+  IDs, a pin's page, the pins on a board, a board to follow, a link to open, and "signed out".
+- **Sign out and wipe** deletes the window's cookies, cache and site data.
+
+Once you have used the window, pins are fetched through it, so hidden pins can be archived
+too. The window needs QtWebEngine, which the AppImage does not include yet: there, pin links
+still work, but the Pinterest button is disabled. Run from source to use it.
+
 <br>
 
 <img src="docs/branding/readme/h-sources.png" alt="05 · Where posts come from" width="100%">
@@ -159,10 +190,11 @@ package, Flatpak, AppImage and Snap.
 | 1 | X's embed endpoint (`cdn.syndication.twimg.com`) | First-party and anonymous. Always tried first. |
 | 2 | FxTwitter (`api.fxtwitter.com`) | A third party, used by default only when X refuses a post. Settings → *Use FxTwitter*: never, as fallback, or preferred. |
 | 3 | Wayback Machine (`web.archive.org`) | The last resort for deleted, suspended or restricted posts. If archive.org saved the post's page while it was public, Yamori recovers its text, author and photos. Videos, quotes and engagement counts can't be recovered. |
-| next | Pinterest | Planned: pins and boards, archived the same way. |
+| 4 | Pinterest pin pages (`www.pinterest.com`, `pin.it`) | Every pin. Fetched anonymously, or through the Pinterest window with your Pinterest session once you have used it. Board sync also goes through the window. |
 
-Media comes from X's own CDN (`pbs.twimg.com`, `video.twimg.com`), or from archive.org's copy for
-recovered posts. Third parties see which post IDs you look up; nothing else is sent.
+Media comes from X's own CDN (`pbs.twimg.com`, `video.twimg.com`), Pinterest's (`i.pinimg.com`,
+`v1.pinimg.com`), or from archive.org's copy for recovered posts. Third parties see which post
+IDs you look up; nothing else is sent.
 
 <br>
 
@@ -174,19 +206,20 @@ recovered posts. Third parties see which post IDs you look up; nothing else is s
 |---|---|
 | Executing content | Nothing from a post, export or API is ever executed or auto-opened. Text is HTML-escaped, and names, bios and errors are always rendered as plain text. Links in rendered text point at an opaque side table, so Qt can't follow them by itself. |
 | Opening links | Every link goes through a safety check and a confirmation dialog. Non-web schemes (`javascript:`, `file:`, …), credentials in URLs and invisible or bidi characters are refused. Look-alike Unicode domains (shown as punycode), raw IPs, plain HTTP, odd ports and link shorteners need an extra "I understand" tick. |
-| Network | HTTPS only, to an allowlist of hosts, checked on every redirect hop. Downloads are size-capped while streaming. `~/.netrc` and proxy environment variables are ignored. No cookies, accounts or API keys. The update check reads one small JSON file from `api.github.com` and only ever links to this repository's releases page. |
-| Parsing | Everything that comes from the network or an export file is read in separate parser processes: post data from X, FxTwitter and the Wayback Machine, Telegram exports, the update check, and every image. Before it reads anything, a parser process loses access to all files, sockets and other programs (Landlock and seccomp, where the kernel has them). The app checks each reply before using it: posts against the strict domain models, images as raw pixels whose size must match. Video playback is the exception: Qt Multimedia decodes videos inside the app. |
+| Network | HTTPS only, to an allowlist of hosts, checked on every redirect hop. Downloads are size-capped while streaming. `~/.netrc` and proxy environment variables are ignored. Yamori itself keeps no cookies, accounts or API keys; the optional Pinterest window keeps its own Pinterest session in its own folder. The update check reads one small JSON file from `api.github.com` and only ever links to this repository's releases page. |
+| Parsing | Everything that comes from the network or an export file is read in separate parser processes: post data from X, FxTwitter, the Wayback Machine and Pinterest, Telegram exports, the update check, and every image. Before it reads anything, a parser process loses access to all files, sockets and other programs (Landlock and seccomp, where the kernel has them). The app checks each reply before using it: posts against the strict domain models, images as raw pixels whose size must match. Video playback is the exception: Qt Multimedia decodes videos inside the app. |
 | Downloaded files | Content is verified by magic bytes. File names and extensions are always generated by Yamori. Posts are built in a staging folder and swapped in atomically. Image decoding is memory-capped against decompression bombs. |
 | Portability | All state (`.venv`, caches, `data/`, Qt, fontconfig and Mesa caches via redirected XDG dirs, TMPDIR) lives in this folder. Nothing is written to `$HOME` or system paths. |
 | Supply chain | Three direct runtime dependencies (PySide6, httpx, pydantic), pinned in `requirements.lock` with SHA-256 hashes and installed with `--require-hashes --only-binary=:all:`, so no build scripts run. |
 | Releases | Built by GitHub Actions from a signed tag, with every action pinned to a commit hash. Every build tool the build downloads is checked against a SHA-256, and nothing downloaded is executed while building. The build runs in an isolated reusable workflow and signs its provenance (SLSA Build Level 3, `gh attestation verify`). Publishing waits for the maintainer's approval, release tags can't be moved or deleted, and published releases are immutable. |
+| Pinterest window | A separate QtWebEngine process with Chromium's own sandbox left on, also inside bubblewrap. Requests outside Pinterest and the sign-in pages are blocked before they leave the computer. Downloads, permissions, clipboard access and full screen are refused, and links to other sites go through Yamori's usual check and confirmation. The window's buttons live in a script world Pinterest's scripts can't see. |
 | Sandbox | `run-sandboxed.sh` and the AppImage: bubblewrap with every namespace unshared except network, `/usr` read-only, a minimal `/etc`, no `/home`, no D-Bus, private `/proc` and `/tmp`, all capabilities dropped. Only the project folder is writable. Inside the sandbox, confirmed links are copied to the clipboard instead of starting a browser. |
 
 ## Is Yamori the right tool?
 
 | If you want… | Use |
 |---|---|
-| Your Telegram-saved X posts archived without an X account, sandboxed, with a library to browse | Yamori |
+| Your saved X posts and Pinterest pins archived without an account, sandboxed, with a library to browse | Yamori |
 | Bulk downloads from X and hundreds of other sites, from a command line, with your account cookies | [gallery-dl](https://github.com/mikf/gallery-dl) |
 | Videos from almost anywhere | [yt-dlp](https://github.com/yt-dlp/yt-dlp) |
 | A heavy-duty, tag-everything personal media archive | [Hydrus Network](https://github.com/hydrusnetwork/hydrus) |
@@ -200,12 +233,13 @@ data/
   library.sqlite3            index of links and posts
   settings.json
   logs/yamori.log
-  posts/<post id>/
+  posts/<post id>/            (a pin: posts/p<pin id>/)
     post.json                normalized post + the provider's raw response
     avatar.jpg  banner.jpg
     media_01.jpg  media_02.mp4  media_02_preview.jpg  media_03.webp (GIF)
     q_avatar.jpg  q_media_01.jpg   (quoted post)
 inbox/                       drop Telegram exports here
+.runtime/pinterest/          the Pinterest window's cookies and cache ("Sign out and wipe" clears it)
 ```
 
 </details>
@@ -218,10 +252,11 @@ inbox/                       drop Telegram exports here
 src/yamori/
   bootstrap.py, paths.py     environment confinement, project-local layout, logging
   config.py                  validated settings (pydantic)
-  domain/                    immutable models, X link parsing (no I/O, no Qt)
+  domain/                    immutable models, X and Pinterest link parsing (no I/O, no Qt)
   sources/telegram_export.py Telegram Desktop JSON/HTML export reader
   net/http.py                allowlisted, size-capped HTTPS client
-  providers/                 X embed, FxTwitter and Wayback strategies, fallback chain
+  providers/                 X embed, FxTwitter and Wayback strategies, fallback chain; Pinterest
+  browser/                   the Pinterest window: its own process, request policy, message bridge
   isolation/                 confined parser processes for every untrusted input
   storage/                   SQLite repository, media store (staging, sniffing)
   services/                  archiver, GIF conversion, link safety, composition root
@@ -251,9 +286,9 @@ and none of it may be redrawn, reused elsewhere, or used to train or prompt an A
 DM Sans and JetBrains Mono are third-party fonts, bundled under the SIL Open Font License 1.1
 (`src/yamori/ui/fonts/`).
 
-Yamori is a personal archiving tool. It is not affiliated with or endorsed by X Corp., Telegram,
-FxTwitter or the Internet Archive. Archive what you're allowed to keep, respect the people who
-made it, and don't redistribute other people's work.
+Yamori is a personal archiving tool. It is not affiliated with or endorsed by X Corp.,
+Pinterest, Telegram, FxTwitter or the Internet Archive. Archive what you're allowed to keep,
+respect the people who made it, and don't redistribute other people's work.
 
 <br>
 
