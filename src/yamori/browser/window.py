@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from yamori.browser import bridge
+from yamori.browser import bridge, skin
 from yamori.browser.policy import (
     HOME,
     Purpose,
@@ -115,19 +115,14 @@ _BOARD_TITLE: Final = r"""(() => {
 # script world, so Pinterest's scripts can neither see nor press it, and the button lives in a
 # closed shadow root, so the page's styles cannot reach it. Clicks only queue the pin ID in
 # this world; the window picks them up from there.
-_SAVE_BUTTONS: Final = r"""(() => {
+_SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
   if (!/(^|\.)pinterest\.[a-z.]{2,10}$/.test(location.hostname) || window.__yamoriButtons) return;
   window.__yamoriButtons = true;
   window.__yamoriQueue = [];
   const queued = new Set();
   const cards = new Set();
   const PIN = /^\/pin\/([0-9]{1,19})\/?$/;
-  const STYLE = ':host{all:initial;position:absolute;top:10px;left:10px;z-index:2147483000;' +
-    'opacity:0;transition:opacity .12s;pointer-events:auto}' +
-    'button{font:600 13px/1 system-ui,sans-serif;border:0;border-radius:999px;' +
-    'padding:9px 13px;background:#7c5cff;color:#fff;cursor:pointer;' +
-    'box-shadow:0 2px 10px rgba(0,0,0,.3)}button:hover{background:#6a48f5}' +
-    'button.done{background:#1f9d55;cursor:default}';
+  const STYLE = __STYLE__;
   const pinOf = (link) => {
     try {
       const url = new URL(link.getAttribute('href') || '', location.href);
@@ -157,7 +152,7 @@ _SAVE_BUTTONS: Final = r"""(() => {
       const id = link && pinOf(link);
       host.style.display = id ? '' : 'none';
       const done = id && queued.has(id);
-      button.textContent = done ? '✓ Queued in Yamori' : 'Save to Yamori';
+      button.textContent = done ? '✓ In Yamori' : 'Save to Yamori';
       button.className = done ? 'done' : '';
       return id;
     };
@@ -168,20 +163,27 @@ _SAVE_BUTTONS: Final = r"""(() => {
         if (type !== 'pointerdown' && type !== 'mousedown') event.preventDefault();
       });
     }
+    let hovering = false;
+    let fade = 0;
     button.addEventListener('click', () => {
       const id = refresh();
-      if (id && !queued.has(id)) {
-        queued.add(id);
-        window.__yamoriQueue.push(id);
-      }
-      refresh();
+      if (!id || queued.has(id)) return;
+      queued.add(id);
+      window.__yamoriQueue.push(id);
+      button.textContent = '✓ Saved to Yamori';
+      button.className = 'done saved';
       host.style.opacity = '1';
+      clearTimeout(fade);
+      fade = setTimeout(() => { if (!hovering) host.style.opacity = ''; refresh(); }, 1600);
     });
-    const show = () => { refresh(); host.style.opacity = '1'; };
+    const show = () => {
+      hovering = true;
+      if (!button.classList.contains('saved')) refresh();
+      host.style.opacity = '1';
+    };
     const hide = () => {
-      const link = linkIn(card);
-      const id = link && pinOf(link);
-      host.style.opacity = id && queued.has(id) ? '1' : '';
+      hovering = false;
+      if (!button.classList.contains('saved')) host.style.opacity = '';
     };
     card.addEventListener('pointerenter', show);
     card.addEventListener('pointerleave', hide);
@@ -609,6 +611,7 @@ class PinterestWindow(QMainWindow):
         self.setCentralWidget(self._build())
         self._fetcher = _PageFetcher(self._profile, send, self._fetch_progress)
         self._scanner = _BoardScanner(self._profile, send, self._fetch_progress_text)
+        self._page.scripts().insert(_skin())
         self._page.scripts().insert(_save_buttons())
         self._saved_timer = QTimer(self)
         self._saved_timer.setInterval(_SAVED_POLL_MS)
@@ -914,10 +917,37 @@ def _profile(storage: Path, guard: _Guard, parent: QWidget) -> QWebEngineProfile
     return profile
 
 
+def _button_style() -> str:
+    t = TOKENS
+    return (
+        ":host{all:initial;position:absolute;left:12px;bottom:12px;z-index:2147483000;"
+        "opacity:0;transition:opacity .16s ease;pointer-events:auto}"
+        f"button{{font:600 13px/1 {skin.FONT_STACK};letter-spacing:.01em;border:0;"
+        "border-radius:999px;padding:9px 14px;cursor:pointer;"
+        f"color:{t.accent_ink};background:linear-gradient(135deg,{t.accent_from},"
+        f"{t.accent_mid} 55%,{t.accent_to});"
+        "box-shadow:0 4px 14px rgba(0,0,0,.35),inset 0 0 0 1px rgba(255,255,255,.12)}"
+        f"button:hover{{filter:brightness(1.08)}}"
+        f"button.done{{background:{t.surface};color:{t.success};cursor:default;"
+        f"box-shadow:0 4px 14px rgba(0,0,0,.35),inset 0 0 0 1px {t.border_strong}}}"
+        "button.done:hover{filter:none}"
+    )
+
+
+def _skin() -> QWebEngineScript:
+    script = QWebEngineScript()
+    script.setName("yamori-skin")
+    script.setSourceCode(skin.injection_script())
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
+    script.setWorldId(_WORLD)
+    script.setRunsOnSubFrames(False)
+    return script
+
+
 def _save_buttons() -> QWebEngineScript:
     script = QWebEngineScript()
     script.setName("yamori-save-buttons")
-    script.setSourceCode(_SAVE_BUTTONS)
+    script.setSourceCode(_SAVE_BUTTONS_TEMPLATE.replace("__STYLE__", json.dumps(_button_style())))
     script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
     script.setWorldId(_WORLD)
     script.setRunsOnSubFrames(False)

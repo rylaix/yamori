@@ -31,6 +31,8 @@ def _harden_environment() -> None:
         for flag in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split()
         if not flag.startswith(_UNSAFE_FLAGS)
     ]
+    # Ask sites for their dark look, to match Yamori.
+    flags.append("--blink-settings=preferredColorScheme=0")
     # WebRTC may not reveal local addresses; there is no use for it here.
     flags.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
