@@ -139,11 +139,20 @@ _SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
     for (const a of card.querySelectorAll('a[href*="/pin/"]')) if (pinOf(a)) return a;
     return null;
   };
+  const pinCard = (card) => {
+    if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
+  };
   const attach = (card) => {
-    if (!card || card.__yamori) return;
-    card.__yamori = true;
+    if (!card) return;
+    if (card.__yamori) {
+      // Pinterest redraws pins (a cached feed gets redrawn right after it shows) and drops
+      // what it didn't put there, the button included: put it back.
+      if (card.__yamori.parentNode !== card) { pinCard(card); card.appendChild(card.__yamori); }
+      return;
+    }
     cards.add(card);
     const host = document.createElement('div');
+    card.__yamori = host;
     const root = host.attachShadow({mode: 'closed'});
     root.innerHTML = '<style>' + STYLE + '</style><button type="button"></button>';
     const button = root.querySelector('button');
@@ -203,7 +212,7 @@ _SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
     card.addEventListener('pointerenter', show);
     card.addEventListener('pointerleave', hide);
     card.addEventListener('mouseover', show);
-    if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
+    pinCard(card);
     card.appendChild(host);
     refresh();
     place();
@@ -224,7 +233,8 @@ _SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
     return count;
   };
   new MutationObserver(() => {
-    if (!pending) { pending = true; requestAnimationFrame(scan); }
+    // A timer, not a frame callback: frames don't run while the window is hidden.
+    if (!pending) { pending = true; setTimeout(scan, 150); }
   }).observe(document.documentElement, {childList: true, subtree: true});
   scan();
 })()"""
@@ -658,9 +668,6 @@ class PinterestWindow(QMainWindow):
         self._address = _AddressBar(editable=True)
         self._address.navigate.connect(self._go)
         bar.addWidget(self._address, 1)
-        self._save_pin = button("Save pin", "check", "primary", "Save this pin to Yamori")
-        self._save_pin.clicked.connect(self._save_current_pin)
-        bar.addWidget(self._save_pin)
         self._save_all = button(
             "Save all here",
             "library",
@@ -727,7 +734,6 @@ class PinterestWindow(QMainWindow):
     def _on_url(self, url: QUrl) -> None:
         self._address.show_url(url)
         text = url.toString()
-        self._save_pin.setEnabled(pin_on_page(text) is not None)
         self._save_all.setEnabled(is_pinterest_page(text) and pin_on_page(text) is None)
         self._follow.setEnabled(board_url(text) is not None)
         if self._collect_timer.isActive():
@@ -751,23 +757,6 @@ class PinterestWindow(QMainWindow):
         self._log.raise_()
 
     # -- saving ------------------------------------------------------------------------------
-
-    def _save_current_pin(self) -> None:
-        pin_id = pin_on_page(self._page.url().toString())
-        if pin_id is None:
-            return
-        self._save_pin.setEnabled(False)
-        self._say("Saving this pin…")
-
-        def sent(page: bytes) -> None:
-            if page:
-                self._send(bridge.PinPage(pin_id, page))
-            else:
-                self._send(bridge.PinsFound((pin_id,), 0))
-            self._say("Sent to Yamori. It appears in your library once it is downloaded.")
-            self._save_pin.setEnabled(pin_on_page(self._page.url().toString()) == pin_id)
-
-        fetch_page(self._page, pin_id, sent)
 
     def fetch_for_yamori(self, ids: tuple[str, ...]) -> None:
         """Yamori asks for these pins' pages; they are fetched one by one in the background."""
