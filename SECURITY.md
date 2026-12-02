@@ -23,7 +23,7 @@ that signs the build's provenance (SLSA Build Level 3). The maintainer approves 
 before it is published, and published releases can't be changed. To check a download:
 
 ```bash
-sha256sum -c SHA256SUMS
-gh attestation verify Yamori-*-x86_64.AppImage -R rylaix/yamori \
+sha256sum -c --ignore-missing SHA256SUMS
+gh attestation verify Yamori-*.AppImage -R rylaix/yamori \
     --signer-workflow rylaix/yamori/.github/workflows/build.yml
 ```

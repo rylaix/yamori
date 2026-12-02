@@ -88,12 +88,18 @@ followed board stays in sync with a folder of its own.
 
 <img src="docs/branding/readme/h-start.png" alt="03 · Quick start" width="100%">
 
-Download `Yamori-<version>-x86_64.AppImage` from the
-[latest release](https://github.com/rylaix/yamori/releases/latest) and run it:
+Each [release](https://github.com/rylaix/yamori/releases/latest) has two AppImages. Pick one:
+
+| File | Size | What's in it |
+|---|---|---|
+| `Yamori-<version>-x86_64.AppImage` | about 60 MB | Everything except the Pinterest window. Pin links still work. |
+| `Yamori-<version>-x86_64-pinterest.AppImage` | about 155 MB | The same, plus the Pinterest window (QtWebEngine) for browsing, signing in and board sync. |
+
+Each one updates only to its own kind, so you can switch by downloading the other.
 
 ```bash
-chmod +x Yamori-*-x86_64.AppImage
-./Yamori-*-x86_64.AppImage        # starts inside the bubblewrap sandbox when bwrap is installed
+chmod +x Yamori-*.AppImage
+./Yamori-*.AppImage               # starts inside the bubblewrap sandbox when bwrap is installed
 ```
 
 Python, Qt and every library Yamori needs are inside the file. Your library lives in a
@@ -105,8 +111,8 @@ Each release is built by GitHub Actions from a signed tag. To check that your do
 exactly what was built:
 
 ```bash
-sha256sum -c SHA256SUMS                                  # the file arrived intact
-gh attestation verify Yamori-*-x86_64.AppImage -R rylaix/yamori \
+sha256sum -c --ignore-missing SHA256SUMS                 # the file arrived intact
+gh attestation verify Yamori-*.AppImage -R rylaix/yamori \
     --signer-workflow rylaix/yamori/.github/workflows/build.yml   # built by this repo's release workflow
 ```
 
@@ -178,8 +184,8 @@ though, including secret boards, so the window lets you sign in to Pinterest if 
 - **Sign out and wipe** deletes the window's cookies, cache and site data.
 
 Once you have used the window, pins are fetched through it, so hidden pins can be archived
-too. The window needs QtWebEngine, which the AppImage does not include yet: there, pin links
-still work, but the Pinterest button is disabled. Run from source to use it.
+too. The window needs QtWebEngine: it is in the `-pinterest` AppImage and in source installs.
+In the smaller AppImage, pin links still work, but the Pinterest button is disabled.
 
 <br>
 
@@ -213,7 +219,7 @@ IDs you look up; nothing else is sent.
 | Supply chain | Three direct runtime dependencies (PySide6, httpx, pydantic), pinned in `requirements.lock` with SHA-256 hashes and installed with `--require-hashes --only-binary=:all:`, so no build scripts run. |
 | Releases | Built by GitHub Actions from a signed tag, with every action pinned to a commit hash. Every build tool the build downloads is checked against a SHA-256, and nothing downloaded is executed while building. The build runs in an isolated reusable workflow and signs its provenance (SLSA Build Level 3, `gh attestation verify`). Publishing waits for the maintainer's approval, release tags can't be moved or deleted, and published releases are immutable. |
 | Pinterest window | A separate QtWebEngine process with Chromium's own sandbox left on, also inside bubblewrap. Requests outside Pinterest and the sign-in pages are blocked before they leave the computer. Downloads, permissions, clipboard access and full screen are refused, and links to other sites go through Yamori's usual check and confirmation. The window's buttons live in a script world Pinterest's scripts can't see. |
-| Sandbox | `run-sandboxed.sh` and the AppImage: bubblewrap with every namespace unshared except network, `/usr` read-only, a minimal `/etc`, no `/home`, no D-Bus, private `/proc` and `/tmp`, all capabilities dropped. Only the project folder is writable. Inside the sandbox, confirmed links are copied to the clipboard instead of starting a browser. |
+| Sandbox | `run-sandboxed.sh` and the AppImages: bubblewrap with every namespace unshared except network, `/usr` read-only, a minimal `/etc`, no `/home`, no D-Bus, private `/proc` and `/tmp`, all capabilities dropped. Only the project folder is writable. Inside the sandbox, confirmed links are copied to the clipboard instead of starting a browser. |
 
 ## Is Yamori the right tool?
 
@@ -261,7 +267,7 @@ src/yamori/
   storage/                   SQLite repository, media store (staging, sniffing)
   services/                  archiver, GIF conversion, link safety, composition root
   ui/                        PySide6 pages, grid tiles, motion and scroll physics, theme
-packaging/                   the shared bubblewrap sandbox, the AppImage build
+packaging/                   the shared bubblewrap sandbox, the AppImage builds
 .github/workflows/           CI checks, Scorecard, and releases built from signed tags
 ```
 

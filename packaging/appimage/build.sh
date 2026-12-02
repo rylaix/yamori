@@ -2,7 +2,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
 # Build dist/Yamori-<version>-x86_64.AppImage, and its .zsync delta file when zsyncmake is
-# installed.
+# installed. With --pinterest, build dist/Yamori-<version>-x86_64-pinterest.AppImage instead:
+# the same app plus QtWebEngine for the Pinterest window, about 195 MB larger. Each edition
+# updates only to its own kind; the default name stays the same as in earlier releases.
 #
 # Nothing downloaded is executed while building. The Python runtime and the AppImage runtime
 # come from pinned URLs and are checked against SHA-256 hashes. The Python image is unpacked
@@ -19,8 +21,15 @@ PYTHON_SHA256="79b23d803d18bc6c9bca94accfa4022541dc1dfad064dceaa92ad20776ab3cb4"
 RUNTIME_URL="https://github.com/AppImage/type2-runtime/releases/download/20251108/runtime-x86_64"
 RUNTIME_SHA256="2fca8b443c92510f1483a883f60061ad09b46b978b2631c807cd873a47ec260d"
 PYTHON_VERSION="3.13"
-UPDATE_INFO="gh-releases-zsync|rylaix|yamori|latest|Yamori-*-x86_64.AppImage.zsync"
 HOST_PYTHON="${HOST_PYTHON:-python3}"
+
+EDITION=""
+case "${1:-}" in
+    "") ;;
+    --pinterest) EDITION="-pinterest" ;;
+    *) echo "usage: $0 [--pinterest]" >&2; exit 2 ;;
+esac
+UPDATE_INFO="gh-releases-zsync|rylaix|yamori|latest|Yamori-*-x86_64$EDITION.AppImage.zsync"
 
 for tool in curl sha256sum unsquashfs mksquashfs "$HOST_PYTHON"; do
     command -v "$tool" >/dev/null || { echo "missing build tool: $tool" >&2; exit 1; }
@@ -32,7 +41,7 @@ EPOCH="${SOURCE_DATE_EPOCH:-$(git log -1 --format=%ct 2>/dev/null || echo 0)}"
 CACHE="$ROOT/.cache/appimage"
 WORK="$CACHE/build"
 APPDIR="$WORK/AppDir"
-NAME="Yamori-$VERSION-x86_64.AppImage"
+NAME="Yamori-$VERSION-x86_64$EDITION.AppImage"
 OUT="$ROOT/dist/$NAME"
 HELPER=(env PYTHONDONTWRITEBYTECODE=1 "$HOST_PYTHON" -I "$ROOT/packaging/appimage/appimage.py")
 
@@ -72,7 +81,11 @@ rm -rf "$APPDIR/AppRun" "$APPDIR"/*.desktop "$APPDIR"/*.png "$APPDIR/.DirIcon" \
     "$STDLIB"/{test,idlelib,turtledemo,tkinter,ensurepip} "$STDLIB"/lib-dynload/_tkinter*
 
 echo "Installing dependencies from requirements.lock"
-"${HELPER[@]}" filter-lock requirements.lock "$WORK/runtime.lock" pyside6 pyside6-webengine pyside6-pdf
+if [[ -n "$EDITION" ]]; then
+    "${HELPER[@]}" filter-lock requirements.lock "$WORK/runtime.lock" pyside6 pyside6-pdf
+else
+    "${HELPER[@]}" filter-lock requirements.lock "$WORK/runtime.lock" pyside6 pyside6-webengine pyside6-pdf
+fi
 platforms=()
 for tag in manylinux2014 manylinux_2_17 manylinux_2_28 manylinux_2_31 manylinux_2_34 manylinux_2_35 manylinux_2_39; do
     platforms+=(--platform "${tag}_x86_64")
@@ -82,7 +95,11 @@ PIP_CONFIG_FILE=/dev/null PIP_DISABLE_PIP_VERSION_CHECK=1 "$HOST_PYTHON" -m pip 
     --target "$SITE" --python-version "$PYTHON_VERSION" --implementation cp \
     --abi "cp${PYTHON_VERSION/./}" --abi abi3 --abi none "${platforms[@]}" \
     --requirement "$WORK/runtime.lock"
-"${HELPER[@]}" prune "$SITE"
+if [[ -n "$EDITION" ]]; then
+    "${HELPER[@]}" prune "$SITE" --pinterest
+else
+    "${HELPER[@]}" prune "$SITE"
+fi
 
 echo "Adding Yamori $VERSION"
 mkdir -p "$APPDIR/opt/yamori" "$APPDIR/usr/share/doc/yamori" \
