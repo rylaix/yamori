@@ -120,29 +120,41 @@ _SAVE_BUTTONS: Final = r"""(() => {
   window.__yamoriButtons = true;
   window.__yamoriQueue = [];
   const queued = new Set();
-  const PIN = /^\/pin\/([0-9]{1,19})\/?(?:[?#]|$)/;
-  const STYLE = ':host{all:initial;position:absolute;top:10px;left:10px;z-index:40;' +
-    'opacity:0;transition:opacity .12s}' +
+  const cards = new Set();
+  const PIN = /^\/pin\/([0-9]{1,19})\/?$/;
+  const STYLE = ':host{all:initial;position:absolute;top:10px;left:10px;z-index:2147483000;' +
+    'opacity:0;transition:opacity .12s;pointer-events:auto}' +
     'button{font:600 13px/1 system-ui,sans-serif;border:0;border-radius:999px;' +
     'padding:9px 13px;background:#7c5cff;color:#fff;cursor:pointer;' +
     'box-shadow:0 2px 10px rgba(0,0,0,.3)}button:hover{background:#6a48f5}' +
     'button.done{background:#1f9d55;cursor:default}';
-  const pinOf = (item) => {
-    for (const a of item.querySelectorAll('a[href*="/pin/"]')) {
-      const m = PIN.exec(a.getAttribute('href') || '');
-      if (m) return m[1];
+  const pinOf = (link) => {
+    try {
+      const url = new URL(link.getAttribute('href') || '', location.href);
+      if (!/(^|\.)pinterest\.[a-z.]{2,10}$/.test(url.hostname)) return null;
+      const m = PIN.exec(url.pathname);
+      return m ? m[1] : null;
+    } catch (error) {
+      return null;
     }
+  };
+  // The card of a pin: the grid cell if Pinterest marks one, otherwise the link's parent.
+  const cardOf = (link) => link.closest('[data-grid-item]') || link.parentElement;
+  const linkIn = (card) => {
+    for (const a of card.querySelectorAll('a[href*="/pin/"]')) if (pinOf(a)) return a;
     return null;
   };
-  const attach = (item) => {
-    if (item.__yamori) return;
-    item.__yamori = true;
+  const attach = (card) => {
+    if (!card || card.__yamori) return;
+    card.__yamori = true;
+    cards.add(card);
     const host = document.createElement('div');
     const root = host.attachShadow({mode: 'closed'});
     root.innerHTML = '<style>' + STYLE + '</style><button type="button"></button>';
     const button = root.querySelector('button');
     const refresh = () => {
-      const id = pinOf(item);
+      const link = linkIn(card);
+      const id = link && pinOf(link);
       host.style.display = id ? '' : 'none';
       const done = id && queued.has(id);
       button.textContent = done ? '✓ Queued in Yamori' : 'Save to Yamori';
@@ -165,19 +177,33 @@ _SAVE_BUTTONS: Final = r"""(() => {
       refresh();
       host.style.opacity = '1';
     });
-    item.addEventListener('mouseenter', () => { refresh(); host.style.opacity = '1'; });
-    item.addEventListener('mouseleave', () => {
-      const id = pinOf(item);
+    const show = () => { refresh(); host.style.opacity = '1'; };
+    const hide = () => {
+      const link = linkIn(card);
+      const id = link && pinOf(link);
       host.style.opacity = id && queued.has(id) ? '1' : '';
-    });
-    if (getComputedStyle(item).position === 'static') item.style.position = 'relative';
-    item.appendChild(host);
+    };
+    card.addEventListener('pointerenter', show);
+    card.addEventListener('pointerleave', hide);
+    card.addEventListener('mouseover', show);
+    if (getComputedStyle(card).position === 'static') card.style.position = 'relative';
+    card.appendChild(host);
     refresh();
   };
   let pending = false;
   const scan = () => {
     pending = false;
-    document.querySelectorAll('[data-grid-item]').forEach(attach);
+    for (const link of document.querySelectorAll('a[href*="/pin/"]')) {
+      if (pinOf(link) && link.querySelector('img, video')) attach(cardOf(link));
+    }
+  };
+  window.__yamoriCount = () => {
+    let count = 0;
+    for (const card of cards) {
+      if (card.isConnected && linkIn(card)) count++;
+      else if (!card.isConnected) cards.delete(card);
+    }
+    return count;
   };
   new MutationObserver(() => {
     if (!pending) { pending = true; requestAnimationFrame(scan); }
@@ -186,7 +212,8 @@ _SAVE_BUTTONS: Final = r"""(() => {
 })()"""
 _TAKE_SAVED: Final = (
     "(() => { const q = window.__yamoriQueue || []; window.__yamoriQueue = [];"
-    " return q.join(' '); })()"
+    " const n = window.__yamoriCount ? window.__yamoriCount() : -1;"
+    " return JSON.stringify({ids: q, buttons: n}); })()"
 )
 _SAVED_POLL_MS: Final = 700
 _INTRO: Final = (
@@ -661,6 +688,8 @@ class PinterestWindow(QMainWindow):
         status.addWidget(expanding())
         self._fetching = PlainLabel("", "muted")
         status.addWidget(self._fetching)
+        self._buttons = PlainLabel("", "faint")
+        status.addWidget(self._buttons)
         layout.addLayout(status)
         self._update_counts()
         return root
@@ -730,11 +759,23 @@ class PinterestWindow(QMainWindow):
             self._page.runJavaScript(_TAKE_SAVED, _WORLD, self._saved)
 
     def _saved(self, result: object) -> None:
-        if not isinstance(result, str) or not result:
+        if not isinstance(result, str):
             return
-        ids = tuple(dict.fromkeys(result.split()))[: bridge.MAX_PINS]
-        self._send(bridge.PinsFound(ids, 0))
-        self._say(f"Queued in Yamori: {len(ids)} pin{'s' * (len(ids) != 1)}.")
+        try:
+            state = json.loads(result)
+        except ValueError:
+            return
+        buttons = state.get("buttons")
+        if isinstance(buttons, int) and buttons >= 0 and not self._collect_timer.isActive():
+            self._buttons.setText(
+                f"Save buttons on {buttons} pin{'s' * (buttons != 1)} here" if buttons else ""
+            )
+        ids = tuple(dict.fromkeys(i for i in state.get("ids", []) if isinstance(i, str)))[
+            : bridge.MAX_PINS
+        ]
+        if ids:
+            self._send(bridge.PinsFound(ids, 0))
+            self._say(f"Queued in Yamori: {len(ids)} pin{'s' * (len(ids) != 1)}.")
 
     def scan_for_yamori(self, url: str) -> None:
         """Yamori asks for the pins of a followed board."""
