@@ -205,6 +205,7 @@ _SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
       if (!button.classList.contains('saved')) refresh();
       host.style.opacity = '1';
     };
+    host.__show = show;
     const hide = () => {
       hovering = false;
       if (!button.classList.contains('saved')) host.style.opacity = '';
@@ -232,6 +233,18 @@ _SAVE_BUTTONS_TEMPLATE: Final = r"""(() => {
     }
     return count;
   };
+  // Whatever Pinterest did to the page meanwhile, a pin gets its button the moment the
+  // pointer reaches it.
+  document.addEventListener('pointerover', (event) => {
+    const link = event.target instanceof Element && event.target.closest('a[href*="/pin/"]');
+    if (!link || !pinOf(link) || !link.querySelector('img, video')) return;
+    const card = cardOf(link);
+    if (!card) return;
+    const fresh = !card.__yamori || card.__yamori.parentNode !== card;
+    attach(card);
+    if (fresh && card.__yamori && card.__yamori.__show) card.__yamori.__show();
+  }, true);
+  setInterval(scan, 2000);
   new MutationObserver(() => {
     // A timer, not a frame callback: frames don't run while the window is hidden.
     if (!pending) { pending = true; setTimeout(scan, 150); }

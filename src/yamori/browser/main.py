@@ -10,6 +10,7 @@ would turn it off is removed before QtWebEngine starts.
 from __future__ import annotations
 
 import os
+import signal
 import sys
 from pathlib import Path
 from typing import Final
@@ -39,6 +40,10 @@ def _harden_environment() -> None:
 
 
 def main(storage: str, background: bool = False) -> int:
+    # Ctrl+C in Yamori's terminal reaches this process too. Leave it to Yamori: when Yamori
+    # goes, standard input closes and the window quits cleanly. Caught here instead, the
+    # interrupt lands in whatever Python code runs next and can leave the process hanging.
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
     _harden_environment()
     from PySide6.QtCore import QSocketNotifier
     from PySide6.QtWidgets import QApplication
