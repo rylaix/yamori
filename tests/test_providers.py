@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 
@@ -162,7 +163,9 @@ def test_wayback_retries_while_archive_is_temporarily_offline() -> None:
 def test_wayback_uses_copies_found_while_another_lookup_fails() -> None:
     class _HalfOffline(_WaybackHttp):
         def get_bytes(self, url: str, **kwargs: Any) -> bytes:
-            if "/cdx/" in url and "x.com" in url:
+            parts = urlsplit(url)
+            looked_up = parse_qs(parts.query).get("url", [""])[0]
+            if parts.path.startswith("/cdx/") and urlsplit(f"//{looked_up}").hostname == "x.com":
                 raise NetworkError("connection reset")
             return super().get_bytes(url, **kwargs)
 
