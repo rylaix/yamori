@@ -111,10 +111,89 @@ _BOARD_TITLE: Final = r"""(() => {
   const title = document.querySelector('[data-test-id="board-title"]');
   return title ? title.innerText : '';
 })()"""
+# Adds a "Save to Yamori" button to every pin in Pinterest's grids. It runs in Yamori's own
+# script world, so Pinterest's scripts can neither see nor press it, and the button lives in a
+# closed shadow root, so the page's styles cannot reach it. Clicks only queue the pin ID in
+# this world; the window picks them up from there.
+_SAVE_BUTTONS: Final = r"""(() => {
+  if (!/(^|\.)pinterest\.[a-z.]{2,10}$/.test(location.hostname) || window.__yamoriButtons) return;
+  window.__yamoriButtons = true;
+  window.__yamoriQueue = [];
+  const queued = new Set();
+  const PIN = /^\/pin\/([0-9]{1,19})\/?(?:[?#]|$)/;
+  const STYLE = ':host{all:initial;position:absolute;top:10px;left:10px;z-index:40;' +
+    'opacity:0;transition:opacity .12s}' +
+    'button{font:600 13px/1 system-ui,sans-serif;border:0;border-radius:999px;' +
+    'padding:9px 13px;background:#7c5cff;color:#fff;cursor:pointer;' +
+    'box-shadow:0 2px 10px rgba(0,0,0,.3)}button:hover{background:#6a48f5}' +
+    'button.done{background:#1f9d55;cursor:default}';
+  const pinOf = (item) => {
+    for (const a of item.querySelectorAll('a[href*="/pin/"]')) {
+      const m = PIN.exec(a.getAttribute('href') || '');
+      if (m) return m[1];
+    }
+    return null;
+  };
+  const attach = (item) => {
+    if (item.__yamori) return;
+    item.__yamori = true;
+    const host = document.createElement('div');
+    const root = host.attachShadow({mode: 'closed'});
+    root.innerHTML = '<style>' + STYLE + '</style><button type="button"></button>';
+    const button = root.querySelector('button');
+    const refresh = () => {
+      const id = pinOf(item);
+      host.style.display = id ? '' : 'none';
+      const done = id && queued.has(id);
+      button.textContent = done ? '✓ Queued in Yamori' : 'Save to Yamori';
+      button.className = done ? 'done' : '';
+      return id;
+    };
+    for (const type of ['pointerdown', 'pointerup', 'mousedown', 'mouseup', 'click',
+                        'auxclick', 'dblclick', 'contextmenu', 'touchstart', 'touchend']) {
+      host.addEventListener(type, (event) => {
+        event.stopPropagation();
+        if (type !== 'pointerdown' && type !== 'mousedown') event.preventDefault();
+      });
+    }
+    button.addEventListener('click', () => {
+      const id = refresh();
+      if (id && !queued.has(id)) {
+        queued.add(id);
+        window.__yamoriQueue.push(id);
+      }
+      refresh();
+      host.style.opacity = '1';
+    });
+    item.addEventListener('mouseenter', () => { refresh(); host.style.opacity = '1'; });
+    item.addEventListener('mouseleave', () => {
+      const id = pinOf(item);
+      host.style.opacity = id && queued.has(id) ? '1' : '';
+    });
+    if (getComputedStyle(item).position === 'static') item.style.position = 'relative';
+    item.appendChild(host);
+    refresh();
+  };
+  let pending = false;
+  const scan = () => {
+    pending = false;
+    document.querySelectorAll('[data-grid-item]').forEach(attach);
+  };
+  new MutationObserver(() => {
+    if (!pending) { pending = true; requestAnimationFrame(scan); }
+  }).observe(document.documentElement, {childList: true, subtree: true});
+  scan();
+})()"""
+_TAKE_SAVED: Final = (
+    "(() => { const q = window.__yamoriQueue || []; window.__yamoriQueue = [];"
+    " return q.join(' '); })()"
+)
+_SAVED_POLL_MS: Final = 700
 _INTRO: Final = (
     "This is Pinterest's own site, loaded straight from Pinterest. When you sign in, your "
     "password and session stay between this window and Pinterest: Yamori never reads them, "
-    "and nothing is sent anywhere else. Yamori only gets the pins you choose to save."
+    "and nothing is sent anywhere else. Yamori only gets the pins you choose to save, with "
+    "the violet Save to Yamori buttons it adds to each pin or with the buttons above."
 )
 
 
@@ -503,6 +582,11 @@ class PinterestWindow(QMainWindow):
         self.setCentralWidget(self._build())
         self._fetcher = _PageFetcher(self._profile, send, self._fetch_progress)
         self._scanner = _BoardScanner(self._profile, send, self._fetch_progress_text)
+        self._page.scripts().insert(_save_buttons())
+        self._saved_timer = QTimer(self)
+        self._saved_timer.setInterval(_SAVED_POLL_MS)
+        self._saved_timer.timeout.connect(self._take_saved)
+        self._saved_timer.start()
         self._page.urlChanged.connect(self._on_url)
         self._guard.changed.connect(self._update_counts)
         self._page.load(QUrl(HOME))
@@ -641,6 +725,17 @@ class PinterestWindow(QMainWindow):
         """Yamori asks for these pins' pages; they are fetched one by one in the background."""
         self._fetcher.add(ids)
 
+    def _take_saved(self) -> None:
+        if is_pinterest_page(self._page.url().toString()):
+            self._page.runJavaScript(_TAKE_SAVED, _WORLD, self._saved)
+
+    def _saved(self, result: object) -> None:
+        if not isinstance(result, str) or not result:
+            return
+        ids = tuple(dict.fromkeys(result.split()))[: bridge.MAX_PINS]
+        self._send(bridge.PinsFound(ids, 0))
+        self._say(f"Queued in Yamori: {len(ids)} pin{'s' * (len(ids) != 1)}.")
+
     def scan_for_yamori(self, url: str) -> None:
         """Yamori asks for the pins of a followed board."""
         self._scanner.add(url)
@@ -776,6 +871,16 @@ def _profile(storage: Path, guard: _Guard, parent: QWidget) -> QWebEngineProfile
     ):
         settings.setAttribute(name, value)
     return profile
+
+
+def _save_buttons() -> QWebEngineScript:
+    script = QWebEngineScript()
+    script.setName("yamori-save-buttons")
+    script.setSourceCode(_SAVE_BUTTONS)
+    script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
+    script.setWorldId(_WORLD)
+    script.setRunsOnSubFrames(False)
+    return script
 
 
 def _refuse_download(download: QWebEngineDownloadRequest) -> None:
