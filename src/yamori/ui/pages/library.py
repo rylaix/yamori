@@ -19,7 +19,16 @@ from PySide6.QtCore import (
     QTimer,
     Signal,
 )
-from PySide6.QtGui import QAction, QKeySequence, QMouseEvent, QResizeEvent, QShortcut
+from PySide6.QtGui import (
+    QAction,
+    QContextMenuEvent,
+    QGuiApplication,
+    QKeyEvent,
+    QKeySequence,
+    QMouseEvent,
+    QResizeEvent,
+    QShortcut,
+)
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QFrame,
@@ -36,6 +45,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from yamori.domain.links import extract_post_links
 from yamori.domain.models import ArchivedPost
 from yamori.storage.media_store import MediaStore
 from yamori.storage.repository import MAX_FOLDER_NAME, Folder, LibraryEntry
@@ -72,6 +82,7 @@ class LibraryPage(QWidget):
     copy_requested = Signal(str)
     reveal_requested = Signal(str)
     import_requested = Signal()
+    paste_requested = Signal()
     # work on one or many posts (lists of post ids)
     delete_requested = Signal(list)
     refetch_requested = Signal(list)
@@ -122,7 +133,8 @@ class LibraryPage(QWidget):
             EmptyState(
                 "library",
                 "Nothing hoarded yet!",
-                "Paste X links with Ctrl+V, or give me the .json file Telegram makes for you. "
+                "Paste X or Pinterest links with Ctrl+V or a right click, or give me the .json "
+                "file Telegram makes for you. "
                 "No login, no password. I'll keep every post safe, offline.",
                 import_button,
                 mood="excited",
@@ -163,6 +175,7 @@ class LibraryPage(QWidget):
         self._search = QLineEdit()
         self._search.setPlaceholderText("Search text, names, @handles…")
         self._search.setClearButtonEnabled(True)
+        self._search.installEventFilter(self)  # Ctrl+V with links in the clipboard adds them
         self._search.setMinimumWidth(180)
         self._search.setMaximumWidth(360)
         self._search.addAction(
@@ -406,9 +419,22 @@ class LibraryPage(QWidget):
         self._apply_breakpoints()
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:
-        if hasattr(self, "_grid_timer") and watched is self._list.viewport():
+        if (
+            watched is self._search
+            and isinstance(event, QKeyEvent)
+            and event.type() in (QEvent.Type.ShortcutOverride, QEvent.Type.KeyPress)
+            and event.matches(QKeySequence.StandardKey.Paste)
+            and extract_post_links(QGuiApplication.clipboard().text())
+        ):
+            if event.type() == QEvent.Type.KeyPress:
+                self.paste_requested.emit()
+            event.accept()
+            return True
+        if not hasattr(self, "_detail"):  # still being built
+            return super().eventFilter(watched, event)
+        if watched is self._list.viewport():
             self._track_pointer(event)
-        if event.type() == QEvent.Type.Resize and hasattr(self, "_grid_timer"):
+        if event.type() == QEvent.Type.Resize:
             if watched is self._list.viewport():
                 self._grid_timer.start()  # reflow after the resize, never inside it
             elif watched is self._detail:
@@ -774,17 +800,29 @@ class LibraryPage(QWidget):
         elif collection.kind is CollectionKind.FOLDER and collection.folder_id is not None:
             self.add_to_folder_requested.emit(post_ids, collection.folder_id)
 
+    def _add_paste_action(self, menu: QMenu) -> None:
+        menu.addAction(icons.icon("paste", TOKENS.text), "Paste links", self.paste_requested.emit)
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        # Right-clicking anywhere the grid doesn't cover, such as the empty library.
+        menu = QMenu(self)
+        self._add_paste_action(menu)
+        menu.exec(event.globalPos())
+
     def _context_menu(self, position: QPoint) -> None:
         clicked = self._list.indexAt(position)
         if clicked.isValid() and not self._list.selectionModel().isSelected(clicked):
             self._list.selectionModel().setCurrentIndex(
                 clicked, QItemSelectionModel.SelectionFlag.ClearAndSelect
             )
-        selection = self._selected_entries()
-        if not selection:
-            return
-        ids = [e.id for e in selection]
+        selection = self._selected_entries() if clicked.isValid() else []
         menu = QMenu(self)
+        self._add_paste_action(menu)
+        if not selection:
+            menu.exec(self._list.viewport().mapToGlobal(position))
+            return
+        menu.addSeparator()
+        ids = [e.id for e in selection]
         if len(selection) == 1:
             archived = selection[0].archived
             menu.addAction(icons.icon("external", TOKENS.text),

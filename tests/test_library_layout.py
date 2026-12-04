@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
-"""The library's layout settles after a resize instead of resizing itself again and again."""
+"""The library page: its layout settles after a resize, and pasting links works from it."""
 
 from __future__ import annotations
 
@@ -14,7 +14,8 @@ from typing import Any, cast
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 import pytest
-from PySide6.QtCore import QEvent, QObject
+from PySide6.QtCore import QEvent, QObject, Qt
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
 from yamori.domain.models import ArchivedPost, Author, Post
@@ -120,3 +121,27 @@ def test_layout_switch_needs_extra_room_to_switch_back(
     page.resize(LibraryPage.NARROW + 10, 900)
     _pump(app, 0.03)
     assert page._layout_mode == "medium"
+
+
+def test_pasting_links_into_search_adds_them(app: QApplication, page: LibraryPage) -> None:
+
+    pasted: list[None] = []
+    page.paste_requested.connect(lambda: pasted.append(None))
+    page._search.setFocus()
+    QApplication.clipboard().setText("look https://x.com/someone/status/1234567890 here")
+    QTest.keyClick(page._search, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    assert pasted == [None]
+    assert page._search.text() == ""
+
+
+def test_pasting_plain_text_into_search_still_searches(
+    app: QApplication, page: LibraryPage
+) -> None:
+
+    pasted: list[None] = []
+    page.paste_requested.connect(lambda: pasted.append(None))
+    page._search.setFocus()
+    QApplication.clipboard().setText("sunset")
+    QTest.keyClick(page._search, Qt.Key.Key_V, Qt.KeyboardModifier.ControlModifier)
+    assert pasted == []
+    assert page._search.text() == "sunset"
