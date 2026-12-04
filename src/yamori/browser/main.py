@@ -63,7 +63,10 @@ def main(storage: str, background: bool = False) -> int:
     from PySide6.QtWidgets import QApplication
 
     from yamori.browser.window import PinterestWindow
+    from yamori.ui import motion
     from yamori.ui.theme import apply_theme
+
+    motion.set_enabled(os.environ.get(bridge.ANIMATIONS_VARIABLE) != "0")
 
     app = QApplication(sys.argv[:1])
     app.setApplicationName("yamori-pinterest")

@@ -20,6 +20,8 @@ from typing import Final
 from PySide6.QtCore import QObject, QProcess, QProcessEnvironment, Signal
 
 from yamori.browser import bridge
+from yamori.browser.bridge import ANIMATIONS_VARIABLE
+from yamori.ui import motion
 
 log = logging.getLogger(__name__)
 
@@ -178,4 +180,6 @@ def _environment() -> QProcessEnvironment:
     for key, value in os.environ.items():
         if not key.startswith(("PYTHON", "QTWEBENGINE_DISABLE", "QTWEBENGINE_REMOTE")):
             environment.insert(key, value)
+    # The window follows Yamori's setting for animations, as it is when the window starts.
+    environment.insert(ANIMATIONS_VARIABLE, "1" if motion.enabled() else "0")
     return environment

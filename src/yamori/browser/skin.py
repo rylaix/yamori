@@ -19,16 +19,11 @@ from yamori.ui.theme import FONT_DIR, TOKENS
 
 _FONTS: Final = (("DMSans-Regular.ttf", 400), ("DMSans-Medium.ttf", 500), ("DMSans-Bold.ttf", 700))
 FONT_STACK: Final = '"Yamori DM Sans", "DM Sans", system-ui, sans-serif'
-# Pinterest keeps the panel with the sign-in QR code light in every theme. Inside it, its own
-# light colors come back, so the text there stays readable and the code sits on white, where
-# phones read it best. The panel is the part holding the code but not the sign-in form.
-_LIGHT_PANEL: Final = 'div:has([data-test-id="qr-code-image"]):not(:has(input))'
-_LIGHT_COLORS: Final = (
-    ("text-default", "#211922"),
-    ("text-subtle", "#62625b"),
-    ("icon-default", "#211922"),
-    ("background-default", "#ffffff"),
-)
+# The sign-in QR code. Pinterest puts it on a panel it paints light with an inline style, which
+# left the themed text on it unreadable: that panel takes the theme's surface instead. The
+# code itself stays dark on white, the way phones read it best, in every layout.
+_LIGHT_PANEL: Final = '[style*="background-color: rgb(246, 246, 243)"]'
+_QR_FRAME: Final = 'div:has(> [data-test-id="qr-code-image"])'
 
 
 def _rgba(color: str, alpha: float) -> str:
@@ -120,17 +115,16 @@ def stylesheet() -> str:
         if (FONT_DIR / name).is_file()
     )
     variables = ";".join(f"{name}:{value}" for name, value in _semantic().items())
-    light = ";".join(
-        f"--sema-color{state}-{name}:{value}"
-        for name, value in _LIGHT_COLORS
-        for state in ("", "-hover", "-pressed")
-    )
     # html:root outranks Pinterest's own :root rule, wherever its stylesheet ends up.
     return (
         f"{faces}html:root{{color-scheme:dark;{variables}}}"
         f"html,body{{background-color:{TOKENS.bg}!important}}"
         f"::selection{{background:{TOKENS.accent_soft};color:{TOKENS.text}}}"
-        f"{_LIGHT_PANEL}{{{light}}}"
+        # Thin lilac scrollbars on a clear track, like the rest of Yamori.
+        f"*{{scrollbar-width:thin;scrollbar-color:{TOKENS.border_strong} transparent}}"
+        f"html:hover{{scrollbar-color:{TOKENS.faint} transparent}}"
+        f"{_LIGHT_PANEL}{{background-color:{TOKENS.surface}!important}}"
+        f"{_QR_FRAME}{{background-color:#ffffff!important}}"
     )
 
 

@@ -8,7 +8,7 @@ import os
 
 import pytest
 
-from yamori.browser import main, skin
+from yamori.browser import bridge, main, skin
 
 
 def test_fedcm_is_off_so_google_sign_in_opens_its_window(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -27,8 +27,18 @@ def test_fedcm_joins_features_that_are_already_off(monkeypatch: pytest.MonkeyPat
     assert "--no-sandbox" not in flags
 
 
-def test_sign_in_code_panel_keeps_pinterests_light_colors() -> None:
+def test_window_follows_yamoris_animation_setting(monkeypatch: pytest.MonkeyPatch) -> None:
+    from yamori.ui import motion
+    from yamori.ui.pinterest import _environment
+
+    monkeypatch.setattr(motion, "_state", {"enabled": False, "depth": 0})
+    assert _environment().value(bridge.ANIMATIONS_VARIABLE) == "0"
+    monkeypatch.setattr(motion, "_state", {"enabled": True, "depth": 0})
+    assert _environment().value(bridge.ANIMATIONS_VARIABLE) == "1"
+
+
+def test_sign_in_code_stays_dark_on_white_on_a_themed_panel() -> None:
     css = skin.stylesheet()
-    rule = css[css.index('div:has([data-test-id="qr-code-image"])') :]
-    assert "--sema-color-text-default:#211922" in rule
-    assert "--sema-color-background-default:#ffffff" in rule
+    assert 'div:has(> [data-test-id="qr-code-image"]){background-color:#ffffff!important}' in css
+    panel = '[style*="background-color: rgb(246, 246, 243)"]{background-color:'
+    assert panel in css
