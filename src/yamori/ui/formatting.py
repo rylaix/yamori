@@ -5,6 +5,14 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Final
+
+# Month names are spelled out here rather than taken from strftime, which follows the system
+# locale once Qt has started: the rest of the interface is English, so the dates are too.
+_MONTHS: Final = (
+    "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+)  # fmt: skip
 
 
 def compact_number(value: int | None) -> str:
@@ -19,12 +27,13 @@ def compact_number(value: int | None) -> str:
 
 def short_date(moment: datetime) -> str:
     local = moment.astimezone()
-    now = datetime.now().astimezone()
-    return local.strftime("%d %b" if local.year == now.year else "%d %b %Y").lstrip("0")
+    text = f"{local.day} {_MONTHS[local.month - 1][:3]}"
+    return text if local.year == datetime.now().astimezone().year else f"{text} {local.year}"
 
 
 def long_date(moment: datetime) -> str:
-    return moment.astimezone().strftime("%H:%M · %d %B %Y")
+    local = moment.astimezone()
+    return f"{local:%H:%M} · {local.day:02d} {_MONTHS[local.month - 1]} {local.year}"
 
 
 def duration(milliseconds: int | None) -> str:
