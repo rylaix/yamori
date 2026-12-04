@@ -32,11 +32,24 @@ def _harden_environment() -> None:
         for flag in os.environ.get("QTWEBENGINE_CHROMIUM_FLAGS", "").split()
         if not flag.startswith(_UNSAFE_FLAGS)
     ]
+    # Google's "Continue with Google" button tries FedCM first. QtWebEngine has the API but
+    # can't complete it, so the click did nothing. Without it, the button opens Google's
+    # sign-in window as it does in other browsers.
+    _disable_feature(flags, "FedCm")
     # Ask sites for their dark look, to match Yamori.
     flags.append("--blink-settings=preferredColorScheme=0")
     # WebRTC may not reveal local addresses; there is no use for it here.
     flags.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
+
+
+def _disable_feature(flags: list[str], name: str) -> None:
+    """Add `name` to the disabled Chromium features. Only the last such flag would count."""
+    for index, flag in enumerate(flags):
+        if flag.startswith("--disable-features="):
+            flags[index] = f"{flag},{name}"
+            return
+    flags.append(f"--disable-features={name}")
 
 
 def main(storage: str, background: bool = False) -> int:

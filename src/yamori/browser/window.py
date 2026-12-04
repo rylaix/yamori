@@ -374,6 +374,9 @@ class _Popup(QDialog):
         layout.setContentsMargins(8, 8, 8, 8)
         address = _AddressBar(editable=False)
         layout.addWidget(address)
+        # The view doesn't own its page. Without an owner here, the page made in createWindow
+        # could be deleted as soon as that returns, taking the sign-in window with it.
+        page.setParent(self)
         view = QWebEngineView()
         view.setPage(page)
         layout.addWidget(view, 1)
