@@ -261,7 +261,8 @@ _INTRO: Final = (
     "This is Pinterest's own site, loaded straight from Pinterest. When you sign in, your "
     "password and session stay between this window and Pinterest: Yamori never reads them, "
     "and nothing is sent anywhere else. Yamori only gets the pins you choose to save, with "
-    "the violet Save to Yamori buttons it adds to each pin or with the buttons above."
+    "the violet Save to Yamori buttons it adds to each pin, or with Save all here and Follow "
+    "board in the toolbar."
 )
 
 
@@ -390,18 +391,22 @@ class NetworkLog(QDialog):
 
     def __init__(self, guard: _Guard, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Connections of the Pinterest window")
-        self.resize(640, 460)
+        self.setWindowTitle("How the Pinterest window works")
+        self.resize(640, 520)
         self._guard = guard
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
-        layout.addWidget(
-            PlainLabel(
-                "Every site this window talked to since it opened. Anything not needed for "
-                "Pinterest or for signing in is blocked before it leaves your computer.",
-                "muted",
-            )
+        intro = PlainLabel(_INTRO, "muted")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        layout.addSpacing(6)
+        connections = PlainLabel(
+            "Every site this window talked to since it opened. Anything not needed for "
+            "Pinterest or for signing in is blocked before it leaves your computer.",
+            "muted",
         )
+        connections.setWordWrap(True)
+        layout.addWidget(connections)
         self._table = QTableWidget(0, 4)
         self._table.setHorizontalHeaderLabels(("Site", "Used for", "Requests", "Blocked"))
         self._table.verticalHeader().hide()
@@ -700,28 +705,19 @@ class PinterestWindow(QMainWindow):
         )
         self._follow.clicked.connect(self._follow_board)
         bar.addWidget(self._follow)
-        layout.addLayout(bar)
-
-        intro = QFrame()
-        intro.setObjectName("QuoteCard")
-        strip = QHBoxLayout(intro)
-        strip.setContentsMargins(12, 8, 12, 8)
-        strip.setSpacing(10)
-        shield = PlainLabel("")
-        shield.setPixmap(icons.pixmap("shield", TOKENS.success, 18))
-        strip.addWidget(shield, alignment=Qt.AlignmentFlag.AlignTop)
-        text = PlainLabel(_INTRO, "muted")
-        text.setWordWrap(True)
-        strip.addWidget(text, 1)
-        self._counts = button("", "eye", "ghost", "See every site this window connected to")
+        # How the window keeps a sign-in private, and every site it reached, in one place.
+        self._counts = button(
+            "", "shield", "ghost", "How this window works, and every site it connected to"
+        )
+        self._counts.setIcon(icons.icon("shield", TOKENS.success))
         self._counts.clicked.connect(self._show_log)
-        strip.addWidget(self._counts, alignment=Qt.AlignmentFlag.AlignTop)
+        bar.addWidget(self._counts)
         wipe = button(
-            "Sign out and wipe", "trash", "danger", "Delete this window's cookies and cache"
+            "", "trash", "danger", "Sign out and wipe: delete this window's cookies and cache"
         )
         wipe.clicked.connect(self._wipe)
-        strip.addWidget(wipe, alignment=Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(intro)
+        bar.addWidget(wipe)
+        layout.addLayout(bar)
 
         layout.addWidget(self._view, 1)
         status = QHBoxLayout()
@@ -764,7 +760,7 @@ class PinterestWindow(QMainWindow):
 
     def _update_counts(self) -> None:
         allowed, blocked = self._guard.totals()
-        self._counts.setText(f"{allowed} requests · {blocked} blocked")
+        self._counts.setText(f"{allowed} · {blocked} blocked")
 
     def _show_log(self) -> None:
         if self._log is None:
