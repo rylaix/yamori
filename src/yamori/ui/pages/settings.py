@@ -71,6 +71,7 @@ class SettingsPage(QWidget):
     def __init__(self, settings: Settings, context: BootContext) -> None:
         super().__init__()
         self.setObjectName("Page")
+        self.setMinimumWidth(520)
         self._settings: Settings = settings
         self._loading = False
         self._commit_timer = QTimer(self)

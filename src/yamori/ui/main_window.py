@@ -227,6 +227,7 @@ class MainWindow(QMainWindow):
         library.reveal_requested.connect(self._reveal_post)
         library.copy_requested.connect(self._copy_text)
         library.import_requested.connect(self._choose_export)
+        library.paste_requested.connect(self._paste_clipboard)
         library.delete_requested.connect(self._delete_posts)
         library.refetch_requested.connect(self._refetch)
         library.favorite_requested.connect(self._set_favorite)
@@ -334,6 +335,10 @@ class MainWindow(QMainWindow):
         focused = QApplication.focusWidget()
         if isinstance(focused, QLineEdit | QPlainTextEdit):
             return  # let text fields handle their own paste
+        self._paste_clipboard()
+
+    def _paste_clipboard(self) -> None:
+        """Queue the links in the clipboard, or open the paste dialog if it holds none."""
         text = QGuiApplication.clipboard().text()
         links = extract_post_links(text)
         if links:

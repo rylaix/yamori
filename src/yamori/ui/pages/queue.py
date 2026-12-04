@@ -47,6 +47,9 @@ class QueuePage(QWidget):
     def __init__(self) -> None:
         super().__init__()
         self.setObjectName("Page")
+        # Its buttons drop their labels when space runs out (see resizeEvent), so the page
+        # never needs the room the labels take. Hidden, it still sets the window's minimum.
+        self.setMinimumWidth(520)
         self._model = LinkTableModel()
 
         root = QVBoxLayout(self)

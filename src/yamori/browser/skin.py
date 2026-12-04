@@ -19,6 +19,11 @@ from yamori.ui.theme import FONT_DIR, TOKENS
 
 _FONTS: Final = (("DMSans-Regular.ttf", 400), ("DMSans-Medium.ttf", 500), ("DMSans-Bold.ttf", 700))
 FONT_STACK: Final = '"Yamori DM Sans", "DM Sans", system-ui, sans-serif'
+# The sign-in QR code. Pinterest puts it on a panel it paints light with an inline style, which
+# left the themed text on it unreadable: that panel takes the theme's surface instead. The
+# code itself stays dark on white, the way phones read it best, in every layout.
+_LIGHT_PANEL: Final = '[style*="background-color: rgb(246, 246, 243)"]'
+_QR_FRAME: Final = 'div:has(> [data-test-id="qr-code-image"])'
 
 
 def _rgba(color: str, alpha: float) -> str:
@@ -115,6 +120,11 @@ def stylesheet() -> str:
         f"{faces}html:root{{color-scheme:dark;{variables}}}"
         f"html,body{{background-color:{TOKENS.bg}!important}}"
         f"::selection{{background:{TOKENS.accent_soft};color:{TOKENS.text}}}"
+        # Thin lilac scrollbars on a clear track, like the rest of Yamori.
+        f"*{{scrollbar-width:thin;scrollbar-color:{TOKENS.border_strong} transparent}}"
+        f"html:hover{{scrollbar-color:{TOKENS.faint} transparent}}"
+        f"{_LIGHT_PANEL}{{background-color:{TOKENS.surface}!important}}"
+        f"{_QR_FRAME}{{background-color:#ffffff!important}}"
     )
 
 

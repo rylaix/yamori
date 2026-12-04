@@ -3,4 +3,4 @@
 """yamori: a portable, sandboxed archiver for the X posts and Pinterest pins you saved."""
 
 __all__ = ["__version__"]
-__version__ = "1.1.0"
+__version__ = "1.2.0"

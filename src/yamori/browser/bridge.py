@@ -22,6 +22,8 @@ from urllib.parse import urlsplit
 from yamori.browser.policy import board_url
 
 PREFIX: Final = b"yamori-bridge "
+ANIMATIONS_VARIABLE: Final = "YAMORI_ANIMATIONS"
+"""Set by Yamori when it starts the window: "0" when animations are turned off."""
 MAX_LINE: Final = 12 << 20
 MAX_PAGE: Final = 8 << 20
 MAX_PINS: Final = 10_000

@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "yamori"
-version = "1.1.0"
+version = "1.2.0"
 description = "Portable, sandboxed archiver for the X posts and Pinterest pins you saved."
 readme = "README.md"
 requires-python = ">=3.12"
@@ -38,6 +38,7 @@ ignore = ["S101"]
 # Qt virtual overrides (paintEvent, rowCount, ...) must keep Qt's camelCase names.
 "src/yamori/ui/**" = ["N802"]
 "src/yamori/browser/window.py" = ["N802"]
+"src/yamori/browser/chrome.py" = ["N802"]
 "src/yamori/ui/icons.py" = ["E501"]  # inline SVG path data
 
 [tool.mypy]

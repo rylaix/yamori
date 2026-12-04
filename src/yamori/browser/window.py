@@ -12,8 +12,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Final
 
-from PySide6.QtCore import QSize, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QCloseEvent
+from PySide6.QtCore import (
+    QEasingCurve,
+    QEvent,
+    QSettings,
+    QSize,
+    Qt,
+    QTimer,
+    QUrl,
+    QVariantAnimation,
+    Signal,
+)
+from PySide6.QtGui import QCloseEvent, QCursor, QKeySequence, QShortcut
 from PySide6.QtWebEngineCore import (
     QWebEngineDownloadRequest,
     QWebEnginePage,
@@ -25,11 +35,11 @@ from PySide6.QtWebEngineCore import (
 )
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import (
+    QApplication,
     QDialog,
-    QFrame,
     QHBoxLayout,
     QHeaderView,
-    QLineEdit,
+    QLabel,
     QMainWindow,
     QMessageBox,
     QTableWidget,
@@ -39,6 +49,18 @@ from PySide6.QtWidgets import (
 )
 
 from yamori.browser import bridge, skin
+from yamori.browser.chrome import (
+    CHROME,
+    AddressPill,
+    ChromeButton,
+    PageCorners,
+    Sidebar,
+    StatusPill,
+    WindowButton,
+    WindowFrame,
+    duration,
+    toggle_maximized,
+)
 from yamori.browser.policy import (
     HOME,
     Purpose,
@@ -49,7 +71,7 @@ from yamori.browser.policy import (
 )
 from yamori.ui import icons
 from yamori.ui.theme import TOKENS
-from yamori.ui.widgets import PlainLabel, button, expanding
+from yamori.ui.widgets import PlainLabel
 
 _WORLD: Final = QWebEngineScript.ScriptWorldId.ApplicationWorld
 """Yamori's scripts run in their own JavaScript world: the page's scripts cannot see them."""
@@ -257,11 +279,21 @@ _TAKE_SAVED: Final = (
     " return JSON.stringify({ids: q, buttons: n}); })()"
 )
 _SAVED_POLL_MS: Final = 700
+_SIDEBAR_WIDTH: Final = 232
+_DOCKED_MARGINS: Final = (2, 2, 0, 2)
+_FOLD_MS: Final = 280
+_SLIDE_MS: Final = 240
+_CONCEAL_MS: Final = 420
+_WATCH_MS: Final = 60
+_EDGE_ZONE: Final = 12
+"""How close to the left edge the pointer brings back the hidden sidebar."""
+_IDEAS: Final = "https://www.pinterest.com/ideas/"
 _INTRO: Final = (
     "This is Pinterest's own site, loaded straight from Pinterest. When you sign in, your "
     "password and session stay between this window and Pinterest: Yamori never reads them, "
     "and nothing is sent anywhere else. Yamori only gets the pins you choose to save, with "
-    "the violet Save to Yamori buttons it adds to each pin or with the buttons above."
+    "the violet Save to Yamori buttons it adds to each pin, or with Save all here and Follow "
+    "board in the toolbar."
 )
 
 
@@ -331,49 +363,20 @@ class _Page(QWebEnginePage):
         return popup
 
 
-class _AddressBar(QFrame):
-    """Always shows which site the page is on and why the window may load it."""
-
-    navigate = Signal(str)
-
-    def __init__(self, editable: bool) -> None:
-        super().__init__()
-        self.setObjectName("Card")
-        row = QHBoxLayout(self)
-        row.setContentsMargins(10, 4, 10, 4)
-        row.setSpacing(8)
-        self._lock = PlainLabel("", "chip")
-        row.addWidget(self._lock)
-        self._field = QLineEdit()
-        self._field.setReadOnly(not editable)
-        self._field.setFrame(False)
-        self._field.returnPressed.connect(self._submit)
-        row.addWidget(self._field, 1)
-
-    def show_url(self, url: QUrl) -> None:
-        text = url.toString()
-        purpose = classify(text)
-        self._lock.setText(f"🔒 {purpose}" if purpose else "Blocked site")
-        self._lock.setToolTip(f"Connected to {url.host()} over HTTPS" if purpose else "")
-        self._field.setText(text)
-        self._field.setCursorPosition(0)
-
-    def _submit(self) -> None:
-        text = self._field.text().strip()
-        if not text.startswith("https://"):
-            text = f"https://{text}"
-        self.navigate.emit(text)
-
-
 class _Popup(QDialog):
     def __init__(self, page: _Page, parent: QWidget) -> None:
         super().__init__(parent)
         self.setWindowTitle("Sign in")
-        self.resize(520, 680)
+        self.setStyleSheet(f"QDialog {{ background: {CHROME}; }}")
+        self.resize(520, 700)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(8, 8, 8, 8)
-        address = _AddressBar(editable=False)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
+        address = AddressPill(editable=False)
         layout.addWidget(address)
+        # The view doesn't own its page. Without an owner here, the page made in createWindow
+        # could be deleted as soon as that returns, taking the sign-in window with it.
+        page.setParent(self)
         view = QWebEngineView()
         view.setPage(page)
         layout.addWidget(view, 1)
@@ -387,18 +390,22 @@ class NetworkLog(QDialog):
 
     def __init__(self, guard: _Guard, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setWindowTitle("Connections of the Pinterest window")
-        self.resize(640, 460)
+        self.setWindowTitle("How the Pinterest window works")
+        self.resize(640, 520)
         self._guard = guard
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
-        layout.addWidget(
-            PlainLabel(
-                "Every site this window talked to since it opened. Anything not needed for "
-                "Pinterest or for signing in is blocked before it leaves your computer.",
-                "muted",
-            )
+        intro = PlainLabel(_INTRO, "muted")
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        layout.addSpacing(6)
+        connections = PlainLabel(
+            "Every site this window talked to since it opened. Anything not needed for "
+            "Pinterest or for signing in is blocked before it leaves your computer.",
+            "muted",
         )
+        connections.setWordWrap(True)
+        layout.addWidget(connections)
         self._table = QTableWidget(0, 4)
         self._table.setHorizontalHeaderLabels(("Site", "Used for", "Requests", "Blocked"))
         self._table.verticalHeader().hide()
@@ -628,6 +635,10 @@ class PinterestWindow(QMainWindow):
         self._send = send
         self._closing_for_wipe = False
         self.setWindowTitle("Pinterest · Yamori")
+        # The window draws its own rounded frame, so the system's title bar and square
+        # corners go; what lies outside the rounded corners is see-through.
+        self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
+        self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setWindowIcon(icons.icon("logo", TOKENS.accent))
         self.resize(1180, 860)
 
@@ -648,6 +659,8 @@ class PinterestWindow(QMainWindow):
         self._still = 0
 
         self.setCentralWidget(self._build())
+        self._setup_compact(storage)
+        self._view.setFocus()
         self._fetcher = _PageFetcher(self._profile, send, self._fetch_progress)
         self._scanner = _BoardScanner(self._profile, send, self._fetch_progress_text)
         self._page.scripts().insert(_skin())
@@ -663,75 +676,245 @@ class PinterestWindow(QMainWindow):
     # -- layout ------------------------------------------------------------------------------
 
     def _build(self) -> QWidget:
-        root = QWidget()
-        layout = QVBoxLayout(root)
-        layout.setContentsMargins(10, 10, 10, 0)
-        layout.setSpacing(8)
+        # Laid out like a modern sidebar browser: Yamori's controls in a slim column on the
+        # left, Pinterest's site floating beside it as a rounded card. The frame itself is
+        # the title bar: drag any free part of it to move the window.
+        root = WindowFrame()
+        self._frame = root
+        layout = QHBoxLayout(root)
+        layout.setContentsMargins(10, 10, 10, 10)
+        layout.setSpacing(10)
 
-        bar = QHBoxLayout()
-        bar.setSpacing(6)
-        back = button("", "chevron_left", "ghost", "Back")
-        back.clicked.connect(self._view.back)
-        forward = button("", "chevron_right", "ghost", "Forward")
-        forward.clicked.connect(self._view.forward)
-        reload_ = button("", "refresh", "ghost", "Reload")
-        reload_.clicked.connect(self._view.reload)
-        for widget in (back, forward, reload_):
-            bar.addWidget(widget)
-        self._address = _AddressBar(editable=True)
+        side = Sidebar(root, _SIDEBAR_WIDTH)
+        side.setFixedWidth(_SIDEBAR_WIDTH)
+        self._side = side
+        self._layout = layout
+        column = QVBoxLayout(side.content)
+        self._column = column
+        column.setContentsMargins(*_DOCKED_MARGINS)
+        column.setSpacing(6)
+
+        top = QHBoxLayout()
+        top.setContentsMargins(4, 0, 0, 0)
+        top.setSpacing(2)
+        mark = QLabel()
+        mark.setPixmap(icons.brand(22))
+        mark.setToolTip("Yamori's Pinterest window")
+        top.addWidget(mark)
+        self._side_toggle = ChromeButton("sidebar", tooltip="Hide the sidebar (Ctrl+B)")
+        self._side_toggle.clicked.connect(self._toggle_compact)
+        top.addWidget(self._side_toggle)
+        top.addStretch(1)
+        for role, tip, slot in (
+            ("minimize", "Minimize", self.showMinimized),
+            ("maximize", "Maximize", lambda: toggle_maximized(self)),
+            ("close", "Close", self.close),
+        ):
+            control = WindowButton(role, tip)
+            control.clicked.connect(slot)
+            top.addWidget(control)
+        column.addLayout(top)
+        column.addSpacing(6)
+
+        nav = QHBoxLayout()
+        nav.setSpacing(2)
+        for icon_name, tip, slot in (
+            ("chevron_left", "Back", self._view.back),
+            ("chevron_right", "Forward", self._view.forward),
+            ("refresh", "Reload", self._view.reload),
+        ):
+            widget = ChromeButton(icon_name, tooltip=tip)
+            widget.clicked.connect(slot)
+            nav.addWidget(widget)
+        nav.addStretch(1)
+        column.addLayout(nav)
+
+        self._address = AddressPill(editable=True)
         self._address.navigate.connect(self._go)
-        bar.addWidget(self._address, 1)
-        self._save_all = button(
-            "Save all here",
+        column.addWidget(self._address)
+        column.addSpacing(10)
+
+        for icon_name, label, url in (("pin", "Home", HOME), ("search", "Ideas", _IDEAS)):
+            link = ChromeButton(icon_name, label, wide=True)
+            link.clicked.connect(lambda _=False, target=url: self._page.load(QUrl(target)))
+            column.addWidget(link)
+        column.addSpacing(10)
+
+        self._save_all = ChromeButton(
             "library",
-            "ghost",
+            "Save all here",
             "Scroll through this feed or board\nand save its pins",
+            kind="primary",
+            wide=True,
         )
         self._save_all.clicked.connect(self._toggle_collect)
-        bar.addWidget(self._save_all)
-        self._follow = button(
-            "Follow board",
+        column.addWidget(self._save_all)
+        self._follow = ChromeButton(
             "folder_plus",
-            "ghost",
+            "Follow board",
             "Keep this board in sync\nin a folder of its own",
+            wide=True,
         )
         self._follow.clicked.connect(self._follow_board)
-        bar.addWidget(self._follow)
-        layout.addLayout(bar)
+        column.addWidget(self._follow)
+        column.addStretch(1)
 
-        intro = QFrame()
-        intro.setObjectName("QuoteCard")
-        strip = QHBoxLayout(intro)
-        strip.setContentsMargins(12, 8, 12, 8)
-        strip.setSpacing(10)
-        shield = PlainLabel("")
-        shield.setPixmap(icons.pixmap("shield", TOKENS.success, 18))
-        strip.addWidget(shield, alignment=Qt.AlignmentFlag.AlignTop)
-        text = PlainLabel(_INTRO, "muted")
-        text.setWordWrap(True)
-        strip.addWidget(text, 1)
-        self._counts = button("", "eye", "ghost", "See every site this window connected to")
+        # How the window keeps a sign-in private, and every site it reached, in one place.
+        self._counts = ChromeButton("shield", wide=True)
         self._counts.clicked.connect(self._show_log)
-        strip.addWidget(self._counts, alignment=Qt.AlignmentFlag.AlignTop)
-        wipe = button(
-            "Sign out and wipe", "trash", "danger", "Delete this window's cookies and cache"
+        column.addWidget(self._counts)
+        wipe = ChromeButton(
+            "trash",
+            "Sign out and wipe",
+            "Delete this window's cookies and cache",
+            kind="danger",
+            wide=True,
         )
         wipe.clicked.connect(self._wipe)
-        strip.addWidget(wipe, alignment=Qt.AlignmentFlag.AlignTop)
-        layout.addWidget(intro)
+        column.addWidget(wipe)
+        layout.addWidget(side)
 
-        layout.addWidget(self._view, 1)
-        status = QHBoxLayout()
-        self._status = PlainLabel("", "muted")
-        status.addWidget(self._status)
-        status.addWidget(expanding())
-        self._fetching = PlainLabel("", "muted")
-        status.addWidget(self._fetching)
-        self._buttons = PlainLabel("", "faint")
-        status.addWidget(self._buttons)
-        layout.addLayout(status)
+        card = QWidget()
+        card_layout = QVBoxLayout(card)
+        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.addWidget(self._view)
+        PageCorners(card, root.paint_backdrop)
+        self._status = StatusPill(card)
+        layout.addWidget(card, 1)
         self._update_counts()
         return root
+
+    # -- compact mode ------------------------------------------------------------------------
+
+    def _setup_compact(self, storage: Path) -> None:
+        """Compact mode hides the sidebar; it slides back in from the window's left edge."""
+        self._prefs = QSettings(str(storage / "window.ini"), QSettings.Format.IniFormat)
+        self._compact = False
+        self._revealed = False
+        self._fold = QVariantAnimation(self)
+        self._fold.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._fold.valueChanged.connect(self._fold_step)
+        self._slide = QVariantAnimation(self)
+        self._slide.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._slide.valueChanged.connect(lambda x: self._side.move(int(x), self._side.y()))
+        self._slide.finished.connect(self._slid)
+        self._conceal = QTimer(self)
+        self._conceal.setSingleShot(True)
+        self._conceal.setInterval(_CONCEAL_MS)
+        self._conceal.timeout.connect(lambda: self._reveal(False))
+        QShortcut(QKeySequence("Ctrl+B"), self, self._toggle_compact)
+        # Where the pointer is, checked a few times a second while compact. An event filter
+        # on the whole application would see QtWebEngine's internal objects, which PySide
+        # can't always wrap safely.
+        self._watch = QTimer(self)
+        self._watch.setInterval(_WATCH_MS)
+        self._watch.timeout.connect(self._watch_pointer)
+        if self._prefs.value("compact", False, type=bool):
+            self._dock(False, animate=False)
+
+    def _toggle_compact(self) -> None:
+        self._dock(self._compact, animate=True)
+
+    def _dock(self, docked: bool, *, animate: bool) -> None:
+        self._fold.stop()
+        self._slide.stop()
+        self._conceal.stop()
+        self._compact = not docked
+        self._prefs.setValue("compact", self._compact)
+        if self._compact:
+            self._watch.start()
+        else:
+            self._watch.stop()
+        self._side_toggle.setToolTip(
+            "Keep the sidebar open (Ctrl+B)" if self._compact else "Hide the sidebar (Ctrl+B)"
+        )
+        if docked:
+            # From floating (or hidden) back into the frame, unfolding to full width.
+            self._revealed = False
+            self._side.set_floating(False)
+            self._column.setContentsMargins(*_DOCKED_MARGINS)
+            self._side.setParent(None)
+            self._layout.insertWidget(0, self._side)
+            self._side.show()
+            self._fold.setStartValue(0 if animate else _SIDEBAR_WIDTH)
+        else:
+            self._fold.setStartValue(_SIDEBAR_WIDTH if animate else 0)
+        self._fold.setEndValue(_SIDEBAR_WIDTH if docked else 0)
+        self._fold.setDuration(duration(_FOLD_MS) if animate else 0)
+        if self._fold.duration():
+            self._fold.start()
+        else:
+            self._fold_step(self._fold.endValue())
+        if not docked:
+            QTimer.singleShot(self._fold.duration() + 10, self._undock)
+
+    def _fold_step(self, width: object) -> None:
+        value = int(width) if isinstance(width, int | float) else 0
+        self._side.setFixedWidth(value)
+        self._layout.setSpacing(round(10 * value / _SIDEBAR_WIDTH))
+
+    def _undock(self) -> None:
+        """Take the folded sidebar out of the layout; it now floats, hidden off the edge."""
+        if not self._compact:
+            return
+        self._layout.removeWidget(self._side)
+        self._layout.setSpacing(0)
+        self._side.setParent(self._frame)
+        self._side.set_floating(True)
+        self._side.setFixedWidth(_SIDEBAR_WIDTH + Sidebar.SHADOW)
+        self._side.setGeometry(
+            -_SIDEBAR_WIDTH - 60, 10, _SIDEBAR_WIDTH + Sidebar.SHADOW, self._frame.height() - 20
+        )
+        self._column.setContentsMargins(10, 10, 8, 10)
+        self._side.hide()
+
+    def _reveal(self, shown: bool) -> None:
+        if not self._compact or shown == self._revealed:
+            return
+        focused = QApplication.focusWidget()
+        if not shown and focused is not None and self._side.isAncestorOf(focused):
+            return  # typing an address
+        self._revealed = shown
+        self._side.setGeometry(
+            self._side.x(),
+            10,
+            _SIDEBAR_WIDTH + Sidebar.SHADOW,
+            max(200, self._frame.height() - 20),
+        )
+        self._side.show()
+        self._side.raise_()
+        self._slide.stop()
+        self._slide.setStartValue(self._side.x())
+        self._slide.setEndValue(10 if shown else -_SIDEBAR_WIDTH - 60)
+        self._slide.setDuration(duration(_SLIDE_MS))
+        if self._slide.duration():
+            self._slide.start()
+        else:
+            self._side.move(self._slide.endValue(), 10)
+            self._slid()
+
+    def _slid(self) -> None:
+        if not self._revealed and self._compact:
+            self._side.hide()
+
+    def _watch_pointer(self) -> None:
+        if not self._compact or not self.isActiveWindow():
+            return
+        at = self._frame.mapFromGlobal(QCursor.pos())
+        inside = 0 <= at.y() <= self._frame.height()
+        if not self._revealed:
+            if inside and 0 <= at.x() <= _EDGE_ZONE:
+                self._reveal(True)
+            return
+        if self._side.geometry().adjusted(-24, -24, 24 - Sidebar.SHADOW, 24).contains(at):
+            self._conceal.stop()
+        elif not self._conceal.isActive():
+            self._conceal.start()
+
+    def changeEvent(self, event: QEvent) -> None:
+        if event.type() == QEvent.Type.WindowStateChange and hasattr(self, "_frame"):
+            self._frame.update()  # square corners when maximized, round otherwise
+        super().changeEvent(event)
 
     def sizeHint(self) -> QSize:
         return QSize(1180, 860)
@@ -757,11 +940,17 @@ class PinterestWindow(QMainWindow):
         popup.show()
 
     def _say(self, text: str) -> None:
-        self._status.setText(text)
+        self._status.say(text)
 
     def _update_counts(self) -> None:
         allowed, blocked = self._guard.totals()
-        self._counts.setText(f"{allowed} requests · {blocked} blocked")
+        self._counts.setText(
+            f"{blocked} request{'s' * (blocked != 1)} blocked" if blocked else "Nothing blocked"
+        )
+        self._counts.setToolTip(
+            f"{allowed} requests went to Pinterest or a sign-in page, {blocked} were blocked."
+            "\nOpen to see how this window works and every site it reached."
+        )
 
     def _show_log(self) -> None:
         if self._log is None:
@@ -788,8 +977,13 @@ class PinterestWindow(QMainWindow):
             return
         buttons = state.get("buttons")
         if isinstance(buttons, int) and buttons >= 0 and not self._collect_timer.isActive():
-            self._buttons.setText(
-                f"Save buttons on {buttons} pin{'s' * (buttons != 1)} here" if buttons else ""
+            self._save_all.setToolTip(
+                "Scroll through this feed or board\nand save its pins"
+                + (
+                    f"\n\nSave buttons on {buttons} pin{'s' * (buttons != 1)} here"
+                    if buttons
+                    else ""
+                )
             )
         ids = tuple(dict.fromkeys(i for i in state.get("ids", []) if isinstance(i, str)))[
             : bridge.MAX_PINS
@@ -803,7 +997,7 @@ class PinterestWindow(QMainWindow):
         self._scanner.add(url)
 
     def _fetch_progress_text(self, text: str) -> None:
-        self._fetching.setText(text)
+        self._status.progress(text)
 
     def _follow_board(self) -> None:
         url = board_url(self._page.url().toString())
@@ -825,7 +1019,7 @@ class PinterestWindow(QMainWindow):
 
     def _fetch_progress(self, done: int, total: int) -> None:
         text = f"Downloading pin details for Yamori: {done} of {total}" if total else ""
-        self._fetching.setText(text)
+        self._status.progress(text)
 
     def _toggle_collect(self) -> None:
         if self._collect_timer.isActive():
@@ -835,6 +1029,7 @@ class PinterestWindow(QMainWindow):
         self._hidden = 0
         self._still = 0
         self._save_all.setText("Stop")
+        self._save_all.set_busy(True)
         self._say("Scrolling through the page and collecting pins…")
         self._collect_timer.start()
 
@@ -868,6 +1063,7 @@ class PinterestWindow(QMainWindow):
     def _stop_collect(self, reason: str | None) -> None:
         self._collect_timer.stop()
         self._save_all.setText("Save all here")
+        self._save_all.set_busy(False)
         ids = tuple(self._collected)[: bridge.MAX_PINS]
         if ids or self._hidden:
             self._send(bridge.PinsFound(ids, self._hidden))
