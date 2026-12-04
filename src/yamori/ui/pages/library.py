@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QMenu,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QVBoxLayout,
     QWidget,
@@ -56,6 +57,8 @@ from yamori.ui.post_view import PostDetail
 from yamori.ui.theme import TOKENS
 from yamori.ui.tiles import GAP, PostTileDelegate, tile_size
 from yamori.ui.widgets import EmptyState, PlainLabel, SegmentedControl, button, expanding
+
+_MODES: Final = ("narrow", "medium", "wide")
 
 
 def _menu_text(name: str) -> str:
@@ -88,6 +91,7 @@ class LibraryPage(QWidget):
         self._folders: list[Folder] = []
         self._shown: ArchivedPost | None = None
         self._layout_mode = ""
+        self._labels_need = 0  # width the detail bar needs with its button labels shown
         self._collections_override: bool | None = None
         self._detail_open = False
         self._columns = 0
@@ -103,6 +107,9 @@ class LibraryPage(QWidget):
         self._proxy.setSourceModel(self._model)
         self._proxy.sort(0, Qt.SortOrder.DescendingOrder)
 
+        # The window's minimum comes from its widest page, hidden ones included; a fixed
+        # minimum keeps it from changing with the layout below.
+        self.setMinimumWidth(self.MINIMUM_WIDTH)
         root = QVBoxLayout(self)
         root.setContentsMargins(0, 0, 0, 0)
         root.setSpacing(0)
@@ -223,6 +230,9 @@ class LibraryPage(QWidget):
         self._list.activated.connect(lambda _: self._open_detail())
         self._list.setMouseTracking(True)
         self._list.setVerticalScrollMode(QListView.ScrollMode.ScrollPerPixel)
+        # A scrollbar that comes and goes changes the grid's width, which reflows the tiles,
+        # which can make it go again: keep it, so the width the grid fills never flips.
+        self._list.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOn)
         self._list.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._list.setDragEnabled(True)
         self._list.setDragDropMode(QAbstractItemView.DragDropMode.DragOnly)
@@ -272,6 +282,8 @@ class LibraryPage(QWidget):
     def _single_actions(self) -> QWidget:
         bar = QFrame()
         bar.setObjectName("ActionBar")
+        # Its labels come and go with the room it has, so it must not ask for room itself.
+        bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         row = QHBoxLayout(bar)
         row.setContentsMargins(16, 10, 16, 10)
         row.setSpacing(6)
@@ -380,6 +392,12 @@ class LibraryPage(QWidget):
 
     WIDE: Final = 1240  # folders, grid and post side by side
     NARROW: Final = 880  # below this the post opens over the grid
+    WRAP: Final = 1120  # below this the filters get a row of their own
+    # A layout switch changes what the page needs, which can move the window back over the
+    # line it just crossed (tiling compositors answer every such change with a new size).
+    # Switching back needs this much more room, so a resize can't bounce between layouts.
+    HYSTERESIS: Final = 32
+    MINIMUM_WIDTH: Final = 520
     _MIN_TILE: Final = 188
     _MAX_TILE: Final = 300
 
@@ -467,6 +485,13 @@ class LibraryPage(QWidget):
 
     def _mode(self) -> str:
         width = self.width()
+        mode = self._mode_at(width)
+        if self._layout_mode and _MODES.index(mode) > _MODES.index(self._layout_mode):
+            # Growing: only switch once clearly past the line.
+            mode = max(self._layout_mode, self._mode_at(width - self.HYSTERESIS), key=_MODES.index)
+        return mode
+
+    def _mode_at(self, width: int) -> str:
         return "wide" if width >= self.WIDE else ("medium" if width >= self.NARROW else "narrow")
 
     def _apply_breakpoints(self) -> None:
@@ -484,7 +509,7 @@ class LibraryPage(QWidget):
         self._detail.setVisible(not narrow or self._detail_open)
         self._list.setVisible(not narrow or not self._detail_open)
         # The filters drop to their own row once the toolbar runs out of room.
-        wrap = self.width() < 1120
+        wrap = self.width() < self.WRAP + (self.HYSTERESIS if self._filters_wrapped else 0)
         if wrap != self._filters_wrapped:
             self._filters_wrapped = wrap
             self._toolbar_rows.setSpacing(12 if wrap else 0)
@@ -529,12 +554,24 @@ class LibraryPage(QWidget):
                 self._list.setGridSize(grid)
 
     def _fit_action_labels(self) -> None:
-        """Show button labels only when the whole bar fits; otherwise icons (with tooltips)."""
-        for widget, label in self._labelled:
-            widget.setText(label)
-        if self._action_bar.sizeHint().width() > self._detail.width():
-            for widget, _ in self._labelled:
-                widget.setText("")
+        """Show button labels only when the whole bar fits; otherwise icons (with tooltips).
+
+        The labelled width is measured once, while the labels are showing, instead of putting
+        them back on every resize: that briefly raised the bar's size hint and made the
+        splitter move again, which resized the panel and called this once more.
+        """
+        labelled = bool(self._labelled[0][0].text())
+        if labelled:
+            self._labels_need = self._action_bar.sizeHint().width()
+        show = self._labels_need <= self._detail.width() if self._labels_need else True
+        if show != labelled:
+            for widget, label in self._labelled:
+                widget.setText(label if show else "")
+            if show:
+                self._labels_need = self._action_bar.sizeHint().width()
+                if self._labels_need > self._detail.width():
+                    for widget, _ in self._labelled:
+                        widget.setText("")
 
     def _toggle_collections(self) -> None:
         showing = not self._collections.isVisible()
