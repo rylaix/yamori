@@ -575,15 +575,17 @@ class MainWindow(QMainWindow):
             self._library.apply_entries(repository.entries([key]))
         self._refresh_timer.start()
 
-    def _on_drained(self) -> None:
-        counts = self._services.repository.counts()
-        failed = counts[LinkState.FAILED] + counts[LinkState.UNAVAILABLE]
-        if failed:
-            self._toast.show_message(
-                f"Done. {failed} post(s) could not be archived (see Queue).", ToastKind.ERROR
-            )
+    def _on_drained(self, archived: int, failed: int) -> None:
+        # Only this batch counts: failures left over from earlier runs are on the Queue page.
+        saved = f"{archived} post{'s' * (archived != 1)} archived"
+        if not failed:
+            self._toast.show_message(f"{saved}.", ToastKind.SUCCESS)
         else:
-            self._toast.show_message("All posts archived.", ToastKind.SUCCESS)
+            if archived:
+                text = f"{saved}, {failed} could not be archived (see Queue)."
+            else:
+                text = f"{failed} post{'s' * (failed != 1)} could not be archived (see Queue)."
+            self._toast.show_message(text, ToastKind.ERROR)
         self._refresh_queue()
 
     def _refresh_queue(self) -> None:

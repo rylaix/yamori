@@ -78,7 +78,7 @@ class ArchiveQueue(QObject):
 
     outcome = Signal(object)
     progress = Signal(int, int)
-    drained = Signal()
+    drained = Signal(int, int)  # archived, not archived: this batch only
 
     def __init__(
         self, archiver: Archiver, runner: BackgroundRunner, parent: QObject | None = None
@@ -89,6 +89,7 @@ class ArchiveQueue(QObject):
         self._active: set[str] = set()
         self._done = 0
         self._total = 0
+        self._failed = 0
 
     @property
     def busy(self) -> bool:
@@ -122,8 +123,11 @@ class ArchiveQueue(QObject):
     def _finish(self, outcome: ArchiveOutcome) -> None:
         self._active.discard(outcome.post_id)
         self._done += 1
+        if outcome.state in (LinkState.FAILED, LinkState.UNAVAILABLE):
+            self._failed += 1
         self.outcome.emit(outcome)
         self.progress.emit(self._done, self._total)
         if not self._active:
-            self._done = self._total = 0
-            self.drained.emit()
+            done, failed = self._done, self._failed
+            self._done = self._total = self._failed = 0
+            self.drained.emit(done - failed, failed)
