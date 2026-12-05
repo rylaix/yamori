@@ -48,6 +48,7 @@ from yamori.sources.telegram_export import DiscoveredLink, ExportFormatError, lo
 from yamori.storage.repository import FolderNameError, LinkState
 from yamori.ui import icons, motion
 from yamori.ui.boards import BoardsDialog
+from yamori.ui.clipboard import copy_media
 from yamori.ui.dialogs import PasteLinksDialog
 from yamori.ui.external import ExternalOpener
 from yamori.ui.formatting import file_size
@@ -59,6 +60,7 @@ from yamori.ui.pages.queue import QueuePage
 from yamori.ui.pages.settings import SettingsPage
 from yamori.ui.pinterest import PinterestWindow
 from yamori.ui.pinterest import available as pinterest_available
+from yamori.ui.post_view import ViewerItem, ViewerRequest
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import StarfieldRail, Toast, ToastKind, UpdateBanner
 from yamori.ui.workers import ArchiveQueue, BackgroundRunner
@@ -117,7 +119,9 @@ class MainWindow(QMainWindow):
         self._library = LibraryPage(services.media_store, self._images)
         self._queue_page = QueuePage()
         self._settings_page = SettingsPage(services.settings, services.context)
-        self._toast = Toast(self._build_shell())
+        shell = self._build_shell()
+        self._viewer = MediaViewer(shell)
+        self._toast = Toast(shell)
         self._connect()
         self._install_shortcuts()
 
@@ -226,6 +230,9 @@ class MainWindow(QMainWindow):
         library.media_requested.connect(self._open_media)
         library.reveal_requested.connect(self._reveal_post)
         library.copy_requested.connect(self._copy_text)
+        library.copy_media_requested.connect(self._copy_media)
+        self._viewer.message.connect(self._toast.show_message)
+        self._viewer.reveal_requested.connect(self._reveal_post)
         library.import_requested.connect(self._choose_export)
         library.paste_requested.connect(self._paste_clipboard)
         library.delete_requested.connect(self._delete_posts)
@@ -278,6 +285,7 @@ class MainWindow(QMainWindow):
     def _install_shortcuts(self) -> None:
         bindings = (
             (QKeySequence.StandardKey.Paste, self._paste_from_clipboard),
+            (QKeySequence.StandardKey.Copy, self._copy_from_selection),
             (QKeySequence.StandardKey.Find, self._focus_search),
             (QKeySequence("Ctrl+I"), self._choose_export),
             (QKeySequence(Qt.Key.Key_Delete), self._delete_current),
@@ -571,15 +579,17 @@ class MainWindow(QMainWindow):
             self._library.apply_entries(repository.entries([key]))
         self._refresh_timer.start()
 
-    def _on_drained(self) -> None:
-        counts = self._services.repository.counts()
-        failed = counts[LinkState.FAILED] + counts[LinkState.UNAVAILABLE]
-        if failed:
-            self._toast.show_message(
-                f"Done. {failed} post(s) could not be archived (see Queue).", ToastKind.ERROR
-            )
+    def _on_drained(self, archived: int, failed: int) -> None:
+        # Only this batch counts: failures left over from earlier runs are on the Queue page.
+        saved = f"{archived} post{'s' * (archived != 1)} archived"
+        if not failed:
+            self._toast.show_message(f"{saved}.", ToastKind.SUCCESS)
         else:
-            self._toast.show_message("All posts archived.", ToastKind.SUCCESS)
+            if archived:
+                text = f"{saved}, {failed} could not be archived (see Queue)."
+            else:
+                text = f"{failed} post{'s' * (failed != 1)} could not be archived (see Queue)."
+            self._toast.show_message(text, ToastKind.ERROR)
         self._refresh_queue()
 
     def _refresh_queue(self) -> None:
@@ -592,9 +602,22 @@ class MainWindow(QMainWindow):
     def _open_link(self, url: str) -> None:
         self._opener.request_open(url, self)
 
-    def _open_media(self, payload: tuple[list, int]) -> None:  # type: ignore[type-arg]
-        items, start = payload
-        MediaViewer(items, start, self).exec()
+    def _open_media(self, request: ViewerRequest) -> None:
+        self._viewer.open(request)
+
+    def _copy_media(self, items: list[ViewerItem]) -> None:
+        self._toast.show_message(copy_media(items))
+
+    def _copy_from_selection(self) -> None:
+        """Ctrl+C: selected text where there is some, otherwise the selected posts' media."""
+        focused = QApplication.focusWidget()
+        if isinstance(focused, QLineEdit | QPlainTextEdit):
+            return
+        if isinstance(focused, QLabel) and focused.hasSelectedText():
+            QGuiApplication.clipboard().setText(focused.selectedText())
+            return
+        if self._pages.currentWidget() is self._library:
+            self._library.copy_selected_media()
 
     def _copy_text(self, text: str) -> None:
         QGuiApplication.clipboard().setText(text)

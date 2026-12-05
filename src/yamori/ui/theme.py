@@ -282,8 +282,6 @@ QSlider::handle:horizontal {
     background: $sunken; border: 1px solid $border; border-radius: 10px;
     font-family: "JetBrains Mono", monospace; font-size: 12px;
 }
-#ViewerBar { background: $stage; border-top: 1px solid $border; }
-#ViewerStage { background: $stage; }
 """)
 
 

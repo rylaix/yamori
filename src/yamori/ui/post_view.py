@@ -10,9 +10,10 @@ from html import escape
 from pathlib import Path
 from typing import Final
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
+    QContextMenuEvent,
     QFont,
     QLinearGradient,
     QPainter,
@@ -26,6 +27,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
     QPushButton,
     QSizePolicy,
     QToolTip,
@@ -60,6 +62,40 @@ class ViewerItem:
     def is_video_file(self) -> bool:
         """GIFs are normally animated WebP; older archives (or no ffmpeg) keep the MP4."""
         return self.path.suffix.lower() in _VIDEO_SUFFIXES
+
+
+@dataclass(frozen=True, slots=True)
+class ViewerRequest:
+    """What the media viewer shows: the files of one post, and where the click came from."""
+
+    items: tuple[ViewerItem, ...]
+    start: int
+    post_id: str
+    title: str = ""
+    subtitle: str = ""
+    origin: QRect | None = None  # the clicked thumbnail, in global coordinates
+
+
+def viewer_items(post: Post, folder_id: str, store: MediaStore) -> list[ViewerItem]:
+    """The downloaded media of `post`, in order; missing files are left out."""
+    return [
+        ViewerItem(
+            kind=item.kind,
+            path=path,
+            poster=store.file(folder_id, item.preview_file),
+            alt_text=item.alt_text,
+        )
+        for item in post.media
+        if (path := store.file(folder_id, item.file)) is not None
+    ]
+
+
+def all_viewer_items(archived: ArchivedPost, store: MediaStore) -> list[ViewerItem]:
+    """Every downloaded file of a post, the quoted post's included."""
+    items = viewer_items(archived.post, archived.id, store)
+    if archived.post.quoted is not None:
+        items += viewer_items(archived.post.quoted, archived.id, store)
+    return items
 
 
 class SafeTextLabel(QLabel):
@@ -100,6 +136,8 @@ class SafeTextLabel(QLabel):
 
 
 class MediaTile(QAbstractButton):
+    menu_requested = Signal(QPoint)  # global position
+
     def __init__(
         self, item: MediaItem, image: Path | None, images: ImageCache, *, single: bool
     ) -> None:
@@ -118,6 +156,9 @@ class MediaTile(QAbstractButton):
 
     def hasHeightForWidth(self) -> bool:
         return self._single
+
+    def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        self.menu_requested.emit(event.globalPos())
 
     def heightForWidth(self, width: int) -> int:
         w, h = self._item.width or 16, self._item.height or 9
@@ -175,7 +216,8 @@ class MediaTile(QAbstractButton):
 
 
 class MediaGrid(QWidget):
-    activated = Signal(int)
+    activated = Signal(int, QRect)  # index, the tile in global coordinates
+    menu_requested = Signal(int, QPoint)
 
     def __init__(self, tiles: list[MediaTile]) -> None:
         super().__init__()
@@ -194,7 +236,12 @@ class MediaGrid(QWidget):
         for index, (tile, (row, column, rows, columns)) in enumerate(
             zip(tiles, positions, strict=True)
         ):
-            tile.clicked.connect(lambda _=False, i=index: self.activated.emit(i))
+            tile.clicked.connect(
+                lambda _=False, i=index, t=tile: self.activated.emit(
+                    i, QRect(t.mapToGlobal(QPoint(0, 0)), t.size())
+                )
+            )
+            tile.menu_requested.connect(lambda at, i=index: self.menu_requested.emit(i, at))
             grid.addWidget(tile, row, column, rows, columns)
         if count > 1:
             rows_used = max(r + rs for r, _, rs, _ in positions)
@@ -352,7 +399,8 @@ class PostCard(QFrame):
     """A post body. Nested (quoted) posts reuse this class in compact mode."""
 
     link_requested = Signal(str)
-    media_requested = Signal(object, int)  # (Post, index)
+    media_requested = Signal(object, int, object)  # Post, index, thumbnail rect (global)
+    media_menu_requested = Signal(object, int, QPoint)  # Post, index, global position
 
     def __init__(
         self,
@@ -398,13 +446,19 @@ class PostCard(QFrame):
                 for item in post.media
             ]
             grid = MediaGrid(tiles)
-            grid.activated.connect(lambda index: self.media_requested.emit(post, index))
+            grid.activated.connect(
+                lambda index, origin: self.media_requested.emit(post, index, origin)
+            )
+            grid.menu_requested.connect(
+                lambda index, at: self.media_menu_requested.emit(post, index, at)
+            )
             layout.addWidget(grid)
 
         if post.quoted is not None:
             quoted = PostCard(post.quoted, folder_id, store, images, nested=True)
             quoted.link_requested.connect(self.link_requested)
             quoted.media_requested.connect(self.media_requested)
+            quoted.media_menu_requested.connect(self.media_menu_requested)
             layout.addWidget(quoted)
 
         if post.website is not None or post.board is not None:
@@ -471,7 +525,9 @@ class PostDetail(QWidget):
     """Scrollable content of the detail pane."""
 
     link_requested = Signal(str)
-    media_requested = Signal(object)  # tuple[list[ViewerItem], int]
+    media_requested = Signal(object)  # ViewerRequest
+    copy_requested = Signal(object)  # list[ViewerItem]
+    reveal_requested = Signal()
 
     def __init__(self, archived: ArchivedPost, store: MediaStore, images: ImageCache) -> None:
         super().__init__()
@@ -491,6 +547,7 @@ class PostDetail(QWidget):
         card = PostCard(archived.post, archived.id, store, images)
         card.link_requested.connect(self.link_requested)
         card.media_requested.connect(self._open_media)
+        card.media_menu_requested.connect(self._media_menu)
         layout.addWidget(card)
 
         footer = QHBoxLayout()
@@ -505,16 +562,53 @@ class PostDetail(QWidget):
         layout.addLayout(footer)
         layout.addStretch(1)
 
-    def _open_media(self, post: Post, index: int) -> None:
-        items = [
-            ViewerItem(
-                kind=item.kind,
-                path=path,
-                poster=self._store.file(self._archived.id, item.preview_file),
-                alt_text=item.alt_text,
+    def _pick(self, post: Post, index: int) -> tuple[list[ViewerItem], int] | None:
+        """The post's files and the position of the clicked one among those on disk."""
+        items = viewer_items(post, self._archived.id, self._store)
+        if not items:
+            return None
+        clicked = self._store.file(self._archived.id, post.media[index].file)
+        position = next((i for i, item in enumerate(items) if item.path == clicked), None)
+        return items, min(index, len(items) - 1) if position is None else position
+
+    def _open_media(self, post: Post, index: int, origin: QRect | None = None) -> None:
+        picked = self._pick(post, index)
+        if picked is None:
+            return
+        items, start = picked
+        self.media_requested.emit(
+            ViewerRequest(
+                items=tuple(items),
+                start=start,
+                post_id=self._archived.id,
+                title=post.author.name,
+                subtitle=short_date(post.created_at),
+                origin=origin,
             )
-            for item in post.media
-            if (path := self._store.file(self._archived.id, item.file)) is not None
-        ]
-        if items:
-            self.media_requested.emit((items, min(index, len(items) - 1)))
+        )
+
+    def _media_menu(self, post: Post, index: int, at: QPoint) -> None:
+        picked = self._pick(post, index)
+        menu = QMenu(self)
+        if picked is not None:
+            items, start = picked
+            item = items[start]
+            noun = (
+                "video"
+                if item.kind is MediaKind.VIDEO
+                else "GIF"
+                if item.kind.is_motion
+                else "image"
+            )
+            menu.addAction(icons.icon("fullscreen", TOKENS.text), f"Open {noun}",
+                           lambda: self._open_media(post, index))  # fmt: skip
+            menu.addAction(icons.icon("copy", TOKENS.text), f"Copy {noun}",
+                           lambda: self.copy_requested.emit([item]))  # fmt: skip
+            if len(items) > 1:
+                menu.addAction(icons.icon("copy", TOKENS.text), f"Copy all {len(items)} files",
+                               lambda: self.copy_requested.emit(items))  # fmt: skip
+            menu.addSeparator()
+        menu.addAction(
+            icons.icon("folder", TOKENS.text), "Show in folder", self.reveal_requested.emit
+        )
+        menu.exec(at)
