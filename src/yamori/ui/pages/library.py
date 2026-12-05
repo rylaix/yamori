@@ -46,7 +46,7 @@ from PySide6.QtWidgets import (
 )
 
 from yamori.domain.links import extract_post_links
-from yamori.domain.models import ArchivedPost
+from yamori.domain.models import ArchivedPost, MediaKind
 from yamori.storage.media_store import MediaStore
 from yamori.storage.repository import MAX_FOLDER_NAME, Folder, LibraryEntry
 from yamori.ui import icons, motion
@@ -63,12 +63,21 @@ from yamori.ui.models import (
     SortOrder,
 )
 from yamori.ui.pages.collections import CollectionsPanel
-from yamori.ui.post_view import PostDetail
+from yamori.ui.post_view import PostDetail, ViewerItem, all_viewer_items
 from yamori.ui.theme import TOKENS
 from yamori.ui.tiles import GAP, PostTileDelegate, tile_size
 from yamori.ui.widgets import EmptyState, PlainLabel, SegmentedControl, button, expanding
 
 _MODES: Final = ("narrow", "medium", "wide")
+
+
+def _copy_label(media: Sequence[ViewerItem]) -> str:
+    if len(media) > 1:
+        return f"Copy {len(media)} files"
+    kind = media[0].kind
+    if kind is MediaKind.PHOTO:
+        return "Copy image"
+    return "Copy video" if kind is MediaKind.VIDEO else "Copy GIF"
 
 
 def _menu_text(name: str) -> str:
@@ -80,6 +89,7 @@ class LibraryPage(QWidget):
     link_requested = Signal(str)
     media_requested = Signal(object)
     copy_requested = Signal(str)
+    copy_media_requested = Signal(object)  # list[ViewerItem]
     reveal_requested = Signal(str)
     import_requested = Signal()
     paste_requested = Signal()
@@ -716,6 +726,8 @@ class LibraryPage(QWidget):
         detail = PostDetail(archived, self._store, self._images)
         detail.link_requested.connect(self.link_requested)
         detail.media_requested.connect(self.media_requested)
+        detail.copy_requested.connect(self.copy_media_requested)
+        detail.reveal_requested.connect(lambda: self.reveal_requested.emit(archived.id))
         detail.setMaximumWidth(820)
         holder = QWidget()
         layout = QHBoxLayout(holder)
@@ -800,6 +812,17 @@ class LibraryPage(QWidget):
         elif collection.kind is CollectionKind.FOLDER and collection.folder_id is not None:
             self.add_to_folder_requested.emit(post_ids, collection.folder_id)
 
+    def _media_of(self, entries: Iterable[LibraryEntry]) -> list[ViewerItem]:
+        return [item for e in entries for item in all_viewer_items(e.archived, self._store)]
+
+    def copy_selected_media(self) -> bool:
+        """Copy the files of the selected posts; False when nothing is selected."""
+        selection = self._selected_entries()
+        if not selection:
+            return False
+        self.copy_media_requested.emit(self._media_of(selection))
+        return True
+
     def _add_paste_action(self, menu: QMenu) -> None:
         menu.addAction(icons.icon("paste", TOKENS.text), "Paste links", self.paste_requested.emit)
 
@@ -830,7 +853,15 @@ class LibraryPage(QWidget):
                            lambda: self.link_requested.emit(archived.post.url))  # fmt: skip
             menu.addAction(icons.icon("copy", TOKENS.text), "Copy link",
                            lambda: self.copy_requested.emit(archived.post.url))  # fmt: skip
-            menu.addSeparator()
+        media = self._media_of(selection)
+        if media:
+            copy = menu.addAction(icons.icon("image", TOKENS.text), _copy_label(media),
+                                  lambda: self.copy_media_requested.emit(media))  # fmt: skip
+            copy.setShortcut(QKeySequence.StandardKey.Copy)
+        if len(selection) == 1:
+            menu.addAction(icons.icon("folder", TOKENS.text), "Show in folder",
+                           lambda: self.reveal_requested.emit(ids[0]))  # fmt: skip
+        menu.addSeparator()
         make_favorite = not all(e.favorite for e in selection)
         menu.addAction(
             icons.icon("star_filled" if make_favorite else "star", TOKENS.favorite),
