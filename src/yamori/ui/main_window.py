@@ -60,7 +60,7 @@ from yamori.ui.pages.queue import QueuePage
 from yamori.ui.pages.settings import SettingsPage
 from yamori.ui.pinterest import PinterestWindow
 from yamori.ui.pinterest import available as pinterest_available
-from yamori.ui.post_view import ViewerItem
+from yamori.ui.post_view import ViewerItem, ViewerRequest
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import StarfieldRail, Toast, ToastKind, UpdateBanner
 from yamori.ui.workers import ArchiveQueue, BackgroundRunner
@@ -119,7 +119,9 @@ class MainWindow(QMainWindow):
         self._library = LibraryPage(services.media_store, self._images)
         self._queue_page = QueuePage()
         self._settings_page = SettingsPage(services.settings, services.context)
-        self._toast = Toast(self._build_shell())
+        shell = self._build_shell()
+        self._viewer = MediaViewer(shell)
+        self._toast = Toast(shell)
         self._connect()
         self._install_shortcuts()
 
@@ -229,6 +231,8 @@ class MainWindow(QMainWindow):
         library.reveal_requested.connect(self._reveal_post)
         library.copy_requested.connect(self._copy_text)
         library.copy_media_requested.connect(self._copy_media)
+        self._viewer.message.connect(self._toast.show_message)
+        self._viewer.reveal_requested.connect(self._reveal_post)
         library.import_requested.connect(self._choose_export)
         library.paste_requested.connect(self._paste_clipboard)
         library.delete_requested.connect(self._delete_posts)
@@ -598,9 +602,8 @@ class MainWindow(QMainWindow):
     def _open_link(self, url: str) -> None:
         self._opener.request_open(url, self)
 
-    def _open_media(self, payload: tuple[list, int]) -> None:  # type: ignore[type-arg]
-        items, start = payload
-        MediaViewer(items, start, self).exec()
+    def _open_media(self, request: ViewerRequest) -> None:
+        self._viewer.open(request)
 
     def _copy_media(self, items: list[ViewerItem]) -> None:
         self._toast.show_message(copy_media(items))

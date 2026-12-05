@@ -10,7 +10,7 @@ from html import escape
 from pathlib import Path
 from typing import Final
 
-from PySide6.QtCore import QPoint, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import (
     QColor,
     QContextMenuEvent,
@@ -62,6 +62,18 @@ class ViewerItem:
     def is_video_file(self) -> bool:
         """GIFs are normally animated WebP; older archives (or no ffmpeg) keep the MP4."""
         return self.path.suffix.lower() in _VIDEO_SUFFIXES
+
+
+@dataclass(frozen=True, slots=True)
+class ViewerRequest:
+    """What the media viewer shows: the files of one post, and where the click came from."""
+
+    items: tuple[ViewerItem, ...]
+    start: int
+    post_id: str
+    title: str = ""
+    subtitle: str = ""
+    origin: QRect | None = None  # the clicked thumbnail, in global coordinates
 
 
 def viewer_items(post: Post, folder_id: str, store: MediaStore) -> list[ViewerItem]:
@@ -204,7 +216,7 @@ class MediaTile(QAbstractButton):
 
 
 class MediaGrid(QWidget):
-    activated = Signal(int)
+    activated = Signal(int, QRect)  # index, the tile in global coordinates
     menu_requested = Signal(int, QPoint)
 
     def __init__(self, tiles: list[MediaTile]) -> None:
@@ -224,7 +236,11 @@ class MediaGrid(QWidget):
         for index, (tile, (row, column, rows, columns)) in enumerate(
             zip(tiles, positions, strict=True)
         ):
-            tile.clicked.connect(lambda _=False, i=index: self.activated.emit(i))
+            tile.clicked.connect(
+                lambda _=False, i=index, t=tile: self.activated.emit(
+                    i, QRect(t.mapToGlobal(QPoint(0, 0)), t.size())
+                )
+            )
             tile.menu_requested.connect(lambda at, i=index: self.menu_requested.emit(i, at))
             grid.addWidget(tile, row, column, rows, columns)
         if count > 1:
@@ -383,7 +399,7 @@ class PostCard(QFrame):
     """A post body. Nested (quoted) posts reuse this class in compact mode."""
 
     link_requested = Signal(str)
-    media_requested = Signal(object, int)  # (Post, index)
+    media_requested = Signal(object, int, object)  # Post, index, thumbnail rect (global)
     media_menu_requested = Signal(object, int, QPoint)  # Post, index, global position
 
     def __init__(
@@ -430,7 +446,9 @@ class PostCard(QFrame):
                 for item in post.media
             ]
             grid = MediaGrid(tiles)
-            grid.activated.connect(lambda index: self.media_requested.emit(post, index))
+            grid.activated.connect(
+                lambda index, origin: self.media_requested.emit(post, index, origin)
+            )
             grid.menu_requested.connect(
                 lambda index, at: self.media_menu_requested.emit(post, index, at)
             )
@@ -507,7 +525,7 @@ class PostDetail(QWidget):
     """Scrollable content of the detail pane."""
 
     link_requested = Signal(str)
-    media_requested = Signal(object)  # tuple[list[ViewerItem], int]
+    media_requested = Signal(object)  # ViewerRequest
     copy_requested = Signal(object)  # list[ViewerItem]
     reveal_requested = Signal()
 
@@ -553,10 +571,21 @@ class PostDetail(QWidget):
         position = next((i for i, item in enumerate(items) if item.path == clicked), None)
         return items, min(index, len(items) - 1) if position is None else position
 
-    def _open_media(self, post: Post, index: int) -> None:
+    def _open_media(self, post: Post, index: int, origin: QRect | None = None) -> None:
         picked = self._pick(post, index)
-        if picked is not None:
-            self.media_requested.emit(picked)
+        if picked is None:
+            return
+        items, start = picked
+        self.media_requested.emit(
+            ViewerRequest(
+                items=tuple(items),
+                start=start,
+                post_id=self._archived.id,
+                title=post.author.name,
+                subtitle=short_date(post.created_at),
+                origin=origin,
+            )
+        )
 
     def _media_menu(self, post: Post, index: int, at: QPoint) -> None:
         picked = self._pick(post, index)
