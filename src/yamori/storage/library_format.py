@@ -17,7 +17,8 @@ import logging
 import sqlite3
 from collections.abc import Iterator
 from datetime import datetime
-from typing import Annotated, Any, Final, Literal
+from enum import StrEnum
+from typing import Annotated, Any, Final, Literal, NamedTuple
 
 from pydantic import (
     AwareDatetime,
@@ -103,24 +104,48 @@ class LibraryManifest(_Strict):
         return self
 
 
-def referenced_files(post: Post) -> Iterator[tuple[str, frozenset[str]]]:
-    """Every local file a post refers to, with the kinds of content it may hold."""
+class FileRole(StrEnum):
+    PROFILE = "profile"
+    """Avatar and banner."""
+    PHOTO = "photo"
+    GIF = "gif"
+    VIDEO = "video"
+    POSTER = "poster"
+    """The still frame shown for a video or GIF before it plays."""
+
+
+class FileRef(NamedTuple):
+    name: str
+    allowed: frozenset[str]
+    """The kinds of content the file may hold: "image", "video"."""
+    role: FileRole
+
+
+def referenced_files(post: Post) -> list[FileRef]:
+    """Every local file a post refers to, each once, the quoted post's included."""
+    found: dict[str, FileRef] = {}
+    for ref in _references(post):
+        found.setdefault(ref.name, ref)
+    return list(found.values())
+
+
+def _references(post: Post) -> Iterator[FileRef]:
     image, video = frozenset({"image"}), frozenset({"video"})
     for name in (post.author.avatar_file, post.author.banner_file):
         if name:
-            yield name, image
+            yield FileRef(name, image, FileRole.PROFILE)
     for item in post.media:
         if item.file:
             if item.kind is MediaKind.PHOTO:
-                yield item.file, image
+                yield FileRef(item.file, image, FileRole.PHOTO)
             elif item.kind is MediaKind.VIDEO:
-                yield item.file, video
+                yield FileRef(item.file, video, FileRole.VIDEO)
             else:  # a GIF is an animated WebP, or the MP4 when it couldn't be converted
-                yield item.file, image | video
+                yield FileRef(item.file, image | video, FileRole.GIF)
         if item.preview_file:
-            yield item.preview_file, image
+            yield FileRef(item.preview_file, image, FileRole.POSTER)
     if post.quoted is not None:
-        yield from referenced_files(post.quoted)
+        yield from _references(post.quoted)
 
 
 # -- reading a library database --------------------------------------------------------------

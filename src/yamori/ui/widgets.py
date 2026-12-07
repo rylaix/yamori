@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import random
 from collections.abc import Sequence
+from datetime import date
 from enum import StrEnum
 from pathlib import Path
 from typing import Final
 
 from PySide6.QtCore import (
+    QDate,
     QEasingCurve,
     QEvent,
     QPoint,
@@ -39,6 +41,7 @@ from PySide6.QtWidgets import (
     QBoxLayout,
     QButtonGroup,
     QComboBox,
+    QDateEdit,
     QFrame,
     QGraphicsOpacityEffect,
     QHBoxLayout,
@@ -399,6 +402,9 @@ class StarfieldRail(QFrame):
             painter.restore()
 
 
+_PROGRESS_MS: Final = 60_000
+
+
 class ToastKind(StrEnum):
     INFO = "info"
     SUCCESS = "success"
@@ -450,13 +456,33 @@ class Toast(QFrame):
         self.raise_()
         self.show()
         # Rise into place from just below on a spring; a toast replacing a visible one nudges.
+        # The nudge starts from wherever the toast is, never further down, so quick
+        # replacements can't add up and push it out of the window.
         if not replacing:
             self._effect.setOpacity(0.0)
-        self._lift.jump(self._lift.value + 7 if replacing else 22.0)
+        self._lift.jump(max(self._lift.value, 7.0) if replacing else 22.0)
         self._lift.set_target(0.0)
         self._animate(1.0)
         self._remaining = msecs
         self._timer.start(msecs)
+
+    def show_progress(self, text: str) -> None:
+        """Show a message that changes often, such as a percentage, without moving the toast.
+
+        The first call rises in like any message; later ones only change the text. It stays up
+        until a regular message replaces it.
+        """
+        if not (self.isVisible() and self._effect.opacity() > 0.5 and self._timer.isActive()):
+            self.show_message(text, ToastKind.INFO, _PROGRESS_MS)
+            return
+        self._label.setText(text)
+        width = self._label.fontMetrics().horizontalAdvance(text) + 8
+        if width > self._label.minimumWidth():  # grow only, so the toast doesn't twitch
+            self._label.setMinimumWidth(min(width, 520))
+            self.adjustSize()
+            self.reposition()
+        self._remaining = _PROGRESS_MS
+        self._timer.start(_PROGRESS_MS)
 
     def reposition(self) -> None:
         self.move(self._lifted_position())
@@ -501,6 +527,23 @@ class Toast(QFrame):
         self._fade.setStartValue(self._effect.opacity())
         self._fade.setEndValue(target)
         self._fade.start()
+
+
+def date_field(initial: QDate, *, enabled: bool = False) -> QDateEdit:
+    """A date entry with a calendar popup, in the ISO form used throughout Yamori."""
+    edit = QDateEdit(initial)
+    edit.setDisplayFormat("yyyy-MM-dd")
+    edit.setCalendarPopup(True)
+    edit.setMaximumDate(QDate.currentDate().addDays(1))
+    edit.setEnabled(enabled)
+    edit.setMinimumWidth(130)
+    edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
+    return edit
+
+
+def picked_day(edit: QDateEdit) -> date:
+    value = edit.date()
+    return date(value.year(), value.month(), value.day()) if value.isValid() else date.today()
 
 
 def expanding() -> QWidget:

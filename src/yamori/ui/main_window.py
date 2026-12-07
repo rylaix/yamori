@@ -47,10 +47,13 @@ from yamori.services.archiver import ArchiveOutcome, Archiver, needs_animation_u
 from yamori.services.container import AppServices
 from yamori.services.library_transfer import (
     DATABASE_NAME,
+    ExportPlan,
     ExportSummary,
     ImportSummary,
+    LibraryCatalog,
     LibrarySource,
     LibraryTransferError,
+    catalog_library,
     export_library,
     import_library,
     open_source,
@@ -68,6 +71,7 @@ from yamori.ui.external import ExternalOpener
 from yamori.ui.formatting import file_size
 from yamori.ui.heap import HeapTrimmer
 from yamori.ui.images import ImageCache
+from yamori.ui.library_export import ExportDialog
 from yamori.ui.media_viewer import MediaViewer
 from yamori.ui.pages.library import LibraryPage
 from yamori.ui.pages.queue import QueuePage
@@ -305,9 +309,7 @@ class MainWindow(QMainWindow):
         self._update_banner.open_requested.connect(self._open_link)
         self._update_banner.skip_requested.connect(self._skip_release)
         self._settings_page.export_library_requested.connect(self._export_library)
-        self._transfer_relay.progress.connect(
-            lambda text: self._toast.show_message(text, ToastKind.INFO, 60_000)
-        )
+        self._transfer_relay.progress.connect(self._toast.show_progress)
         self._settings_page.import_library_requested.connect(self._import_library)
         self._settings_page.reveal_data_requested.connect(
             lambda: self._opener.reveal_folder(self._services.context.paths.data)
@@ -451,6 +453,23 @@ class MainWindow(QMainWindow):
         if self._moving_library:
             self._toast.show_message("The library is being moved already.", ToastKind.ERROR)
             return
+        repository, store = self._services.repository, self._services.media_store
+        dialog = ExportDialog(repository.folders(), self)
+        dialog.export_requested.connect(self._write_export)
+        open_dialog: list[ExportDialog] = [dialog]  # emptied once closed: counting may outlast it
+
+        def counted(catalog: LibraryCatalog) -> None:
+            if open_dialog:
+                open_dialog[0].set_catalog(catalog)
+
+        self._io.submit(
+            lambda: catalog_library(repository, store), counted, self._on_transfer_failed
+        )
+        dialog.exec()
+        open_dialog.clear()
+        dialog.deleteLater()
+
+    def _write_export(self, plan: ExportPlan) -> None:
         folder = self._services.context.paths.data / "exports"
         folder.mkdir(mode=0o700, parents=True, exist_ok=True)
         suggested = folder / f"yamori-library-{datetime.now():%Y-%m-%d}{SUFFIX}"
@@ -464,13 +483,11 @@ class MainWindow(QMainWindow):
         if not path:
             return
         self._moving_library = True
-        self._toast.show_message("Exporting library…", ToastKind.INFO, 60_000)
-        services = self._services
+        self._toast.show_progress("Exporting library…")
+        store = self._services.media_store
         report = self._reporter("Exporting library")
         self._io.submit(
-            lambda: export_library(
-                services.repository, services.media_store, Path(path), progress=report
-            ),
+            lambda: export_library(plan, store, Path(path), progress=report),
             self._on_exported,
             self._on_transfer_failed,
         )
@@ -478,8 +495,13 @@ class MainWindow(QMainWindow):
     def _on_exported(self, summary: ExportSummary) -> None:
         self._moving_library = False
         noun = "post" if summary.posts == 1 else "posts"
+        where = (
+            summary.paths[0].name
+            if len(summary.paths) == 1
+            else f"{len(summary.paths)} files in {summary.paths[0].parent.name}/"
+        )
         self._toast.show_message(
-            f"Exported {summary.posts} {noun} ({file_size(summary.size)}) to {summary.path.name}.",
+            f"Exported {summary.posts} {noun} ({file_size(summary.size)}) to {where}.",
             ToastKind.SUCCESS,
             6000,
         )
@@ -509,7 +531,7 @@ class MainWindow(QMainWindow):
             self._toast.show_message("That is this library.", ToastKind.ERROR)
             return
         self._moving_library = True
-        self._toast.show_message("Reading the library…", ToastKind.INFO, 60_000)
+        self._toast.show_progress("Reading the library…")
         parser = self._services.parser
 
         def load() -> tuple[LibrarySource, LibraryManifest]:

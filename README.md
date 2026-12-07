@@ -188,6 +188,11 @@ yours; posts you already have stay as they are, and favorites, folders and board
 **Replace** swaps your library for another one. Before it does, your current library is moved
 to `data/replaced-<date>/`, so you can import it back from there or delete it later.
 
+The export window can narrow that down: all posts, favorites or one folder, X and Pinterest
+posts, a range of dates saved or posted, with or without photos and videos, the queue and
+followed boards. It can also split the export into parts of 500 MB to 4 GB; each part is a
+complete `.yamori` file and imports on its own.
+
 An imported library is read like any other outside data: the index is parsed in a parser
 process, and a media file is copied only if a post refers to it and its content matches its
 name. Settings are not part of an export.
