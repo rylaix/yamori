@@ -17,12 +17,15 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
 from pathlib import Path
-from typing import Final
+from typing import TYPE_CHECKING, Final
 
 from pydantic import ValidationError
 
 from yamori.domain.links import PostLink
 from yamori.domain.models import ArchivedPost
+
+if TYPE_CHECKING:
+    from yamori.storage.library_format import LibraryManifest
 
 log = logging.getLogger(__name__)
 
@@ -154,6 +157,18 @@ CREATE INDEX board_pins_post ON board_pins(post_id);
 )
 
 
+SCHEMA_VERSION: Final = len(_MIGRATIONS)
+
+
+@dataclass(frozen=True, slots=True)
+class MergeCounts:
+    posts: int = 0
+    favorites: int = 0
+    links: int = 0
+    folders: int = 0
+    boards: int = 0
+
+
 def _now() -> str:
     return datetime.now(UTC).isoformat()
 
@@ -215,6 +230,21 @@ class Repository:
                 if cursor.rowcount:
                     added.append(link)
         return added
+
+    def states(self, post_ids: Iterable[str]) -> dict[str, LinkState]:
+        """The state of each of `post_ids` that is known; unknown ones are left out."""
+        ids = list(dict.fromkeys(post_ids))
+        states: dict[str, LinkState] = {}
+        with self._lock:
+            for start in range(0, len(ids), 500):
+                chunk = ids[start : start + 500]
+                rows = self._db.execute(
+                    "SELECT post_id, state FROM links"  # noqa: S608
+                    f" WHERE post_id IN ({', '.join('?' for _ in chunk)})",
+                    chunk,
+                ).fetchall()
+                states.update({row["post_id"]: LinkState(row["state"]) for row in rows})
+        return states
 
     def links(self) -> list[LinkRecord]:
         with self._lock:
@@ -518,6 +548,148 @@ class Repository:
                 "DELETE FROM folder_posts WHERE folder_id = ? AND post_id = ?",
                 [(folder_id, pid) for pid in post_ids],
             )
+
+    # -- moving libraries ------------------------------------------------------------------
+
+    def snapshot(self) -> LibraryManifest:
+        """Everything in the library, in its portable form."""
+        from yamori.storage.library_format import manifest_from_connection
+
+        with self._lock:
+            return manifest_from_connection(self._db, datetime.now(UTC))
+
+    def post_keys(self) -> set[str]:
+        with self._lock:
+            return {row["post_id"] for row in self._db.execute("SELECT post_id FROM posts")}
+
+    def backup_to(self, path: Path) -> None:
+        """A consistent copy of the database file, taken while the library stays open."""
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        target = sqlite3.connect(path)
+        try:
+            with self._lock:
+                self._db.backup(target)
+        finally:
+            target.close()
+        path.chmod(0o600)
+
+    def clear(self) -> None:
+        """Forget every post, link, folder and board. Media files are not touched."""
+        with self._transaction() as db:
+            for table in ("board_pins", "boards", "folder_posts", "folders", "posts", "links"):
+                db.execute(f"DELETE FROM {table}")  # noqa: S608
+
+    def merge(self, manifest: LibraryManifest, added: set[str]) -> MergeCounts:
+        """Bring another library's records in; what this library already has wins.
+
+        `added` are the posts whose files were just copied in. Favorites, folder memberships
+        and board pins of posts both libraries have are combined.
+        """
+        posts = links = folders = boards = favorites = 0
+        with self._transaction() as db:
+            for item in manifest.posts:
+                key = item.archived.id
+                if key in added:
+                    cursor = db.execute(
+                        "INSERT OR IGNORE INTO posts (post_id, archived_at, document, favorite)"
+                        " VALUES (?, ?, ?, ?)",
+                        (
+                            key,
+                            item.archived.archived_at.isoformat(),
+                            item.archived.model_dump_json(),
+                            int(item.favorite),
+                        ),
+                    )
+                    posts += cursor.rowcount
+                elif item.favorite:
+                    favorites += db.execute(
+                        "UPDATE posts SET favorite = 1 WHERE post_id = ? AND favorite = 0", (key,)
+                    ).rowcount
+            for link in manifest.links:
+                links += db.execute(
+                    "INSERT OR IGNORE INTO links (post_id, handle, source, state, error,"
+                    " attempts, discovered_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        link.post_id,
+                        link.handle,
+                        link.source,
+                        link.state,
+                        link.error,
+                        link.attempts,
+                        link.discovered_at.isoformat(),
+                        link.updated_at.isoformat(),
+                    ),
+                ).rowcount
+            now = _now()
+            for key in added:  # every post brought in has a link, marked archived
+                db.execute(
+                    "INSERT OR IGNORE INTO links"
+                    " (post_id, handle, source, state, discovered_at, updated_at)"
+                    " VALUES (?, NULL, 'library', 'archived', ?, ?)",
+                    (key, now, now),
+                )
+                db.execute(
+                    "UPDATE links SET state = 'archived', error = NULL WHERE post_id = ?", (key,)
+                )
+            # An imported link said "archived" but its post didn't come along: fetch it again.
+            db.executemany(
+                "UPDATE links SET state = 'pending', error = NULL WHERE post_id = ?"
+                " AND state = 'archived' AND post_id NOT IN (SELECT post_id FROM posts)",
+                [(link.post_id,) for link in manifest.links if link.post_id[:1] != "s"],
+            )
+            folder_ids: dict[str, int] = {}
+
+            def folder(name: str) -> int:
+                nonlocal folders
+                clean = _folder_name(name)
+                if clean.casefold() not in folder_ids:
+                    folders += db.execute(
+                        "INSERT OR IGNORE INTO folders (name, created_at) VALUES (?, ?)",
+                        (clean, now),
+                    ).rowcount
+                    (folder_ids[clean.casefold()],) = db.execute(
+                        "SELECT id FROM folders WHERE name = ? COLLATE NOCASE", (clean,)
+                    ).fetchone()
+                return folder_ids[clean.casefold()]
+
+            for entry in manifest.folders:
+                folder_id = folder(entry.name)
+                db.executemany(
+                    "INSERT OR IGNORE INTO folder_posts (folder_id, post_id, added_at)"
+                    " SELECT ?, post_id, ? FROM posts WHERE post_id = ?",
+                    [(folder_id, now, key) for key in entry.posts],
+                )
+            for board in manifest.boards:
+                boards += db.execute(
+                    "INSERT OR IGNORE INTO boards"
+                    " (url, name, folder_id, followed_at, checked_at, error)"
+                    " VALUES (?, ?, ?, ?, ?, ?)",
+                    (
+                        board.url,
+                        _folder_name(board.name),
+                        folder(board.folder) if board.folder else None,
+                        board.followed_at.isoformat(),
+                        board.checked_at.isoformat() if board.checked_at else None,
+                        board.error,
+                    ),
+                ).rowcount
+                (board_id,) = db.execute(
+                    "SELECT id FROM boards WHERE url = ?", (board.url,)
+                ).fetchone()
+                db.executemany(
+                    "INSERT OR IGNORE INTO board_pins (board_id, post_id, seen_at, removed_at)"
+                    " VALUES (?, ?, ?, ?)",
+                    [
+                        (
+                            board_id,
+                            pin.post_id,
+                            pin.seen_at.isoformat(),
+                            pin.removed_at.isoformat() if pin.removed_at else None,
+                        )
+                        for pin in board.pins
+                    ],
+                )
+        return MergeCounts(posts, favorites, links, folders, boards)
 
 
 def _folder_name(name: str) -> str:

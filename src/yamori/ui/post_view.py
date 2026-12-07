@@ -42,7 +42,7 @@ from yamori.ui.formatting import compact_number, duration, long_date, short_date
 from yamori.ui.images import ImageCache, stepped
 from yamori.ui.safe_text import render_post_text
 from yamori.ui.theme import TOKENS
-from yamori.ui.widgets import AvatarButton, PlainLabel, expanding
+from yamori.ui.widgets import AvatarButton, PlainLabel, button, expanding
 
 _GRID_GAP: Final = 4
 _SINGLE_MAX_HEIGHT: Final = 520
@@ -282,6 +282,7 @@ class ProfileHeader(QFrame):
 
     profile_requested = Signal()
     link_requested = Signal(str)
+    download_requested = Signal()
 
     def __init__(self, archived: ArchivedPost, store: MediaStore, images: ImageCache) -> None:
         super().__init__()
@@ -317,6 +318,12 @@ class ProfileHeader(QFrame):
             badge.setToolTip("Verified")
             name_row.addWidget(badge)
         name_row.addStretch(1)
+        if author.source is Source.X:
+            download = button(
+                "Download posts", "queue", "ghost", f"Save posts from @{author.handle}'s profile"
+            )
+            download.clicked.connect(self.download_requested)
+            name_row.addWidget(download)
         details.addLayout(name_row)
         handle = button_like_label(f"@{author.handle}", "handle")
         handle.clicked.connect(self.profile_requested)
@@ -528,6 +535,7 @@ class PostDetail(QWidget):
     media_requested = Signal(object)  # ViewerRequest
     copy_requested = Signal(object)  # list[ViewerItem]
     reveal_requested = Signal()
+    profile_download_requested = Signal(object)  # Author
 
     def __init__(self, archived: ArchivedPost, store: MediaStore, images: ImageCache) -> None:
         super().__init__()
@@ -542,6 +550,9 @@ class PostDetail(QWidget):
             lambda: self.link_requested.emit(archived.post.author.profile_url)
         )
         header.link_requested.connect(self.link_requested)
+        header.download_requested.connect(
+            lambda: self.profile_download_requested.emit(archived.post.author)
+        )
         layout.addWidget(header)
 
         card = PostCard(archived.post, archived.id, store, images)

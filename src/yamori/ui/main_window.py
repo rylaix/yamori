@@ -5,12 +5,13 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
+from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import Final
 
-from PySide6.QtCore import QEvent, QMimeData, QObject, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QMimeData, QObject, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QCloseEvent,
     QDragEnterEvent,
@@ -38,13 +39,26 @@ from PySide6.QtWidgets import (
 )
 
 from yamori.browser import bridge
-from yamori.config import Settings
+from yamori.config import FxTwitterMode, Settings
 from yamori.domain.links import PostLink, extract_post_links, pin_link
-from yamori.domain.models import ArchivedPost
+from yamori.domain.models import ArchivedPost, Author
+from yamori.providers.timeline import ProfileLister
 from yamori.services.archiver import ArchiveOutcome, Archiver, needs_animation_upgrade
 from yamori.services.container import AppServices
+from yamori.services.library_transfer import (
+    DATABASE_NAME,
+    ExportSummary,
+    ImportSummary,
+    LibrarySource,
+    LibraryTransferError,
+    export_library,
+    import_library,
+    open_source,
+    plan_import,
+)
 from yamori.services.updates import Release, UpdateChecker
 from yamori.sources.telegram_export import DiscoveredLink, ExportFormatError, load_saved_messages
+from yamori.storage.library_format import SUFFIX, LibraryManifest
 from yamori.storage.repository import FolderNameError, LinkState
 from yamori.ui import icons, motion
 from yamori.ui.boards import BoardsDialog
@@ -61,6 +75,7 @@ from yamori.ui.pages.settings import SettingsPage
 from yamori.ui.pinterest import PinterestWindow
 from yamori.ui.pinterest import available as pinterest_available
 from yamori.ui.post_view import ViewerItem, ViewerRequest
+from yamori.ui.profile_download import ProfileDownloadDialog
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import StarfieldRail, Toast, ToastKind, UpdateBanner
 from yamori.ui.workers import ArchiveQueue, BackgroundRunner
@@ -73,6 +88,12 @@ _UPDATE_INTERVAL_MS: Final = 24 * 60 * 60 * 1000
 _FIRST_UPDATE_CHECK_MS: Final = 5000
 _BOARD_SYNC_MS: Final = 3 * 60 * 60 * 1000
 _FIRST_BOARD_SYNC_MS: Final = 60_000
+
+
+class _ProgressRelay(QObject):
+    """Carries progress from a background job to the GUI thread."""
+
+    progress = Signal(str)
 
 
 def _upgrade_one(archiver: Archiver, archived: ArchivedPost) -> str | None:
@@ -90,6 +111,11 @@ class MainWindow(QMainWindow):
         self._io = BackgroundRunner(1, self)  # imports / disk scans, never blocked by downloads
         # GIF → WebP conversion is slow (ffmpeg, minutes per file); it must never delay imports.
         self._convert = BackgroundRunner(1, self)
+        self._scans = BackgroundRunner(2, self)  # profile timelines, page by page
+        self._lister = ProfileLister(services.http, services.parser)
+        self._profile_dialogs: dict[str, ProfileDownloadDialog] = {}
+        self._moving_library = False  # an export or import is running
+        self._transfer_relay = _ProgressRelay(self)
         self._queue = ArchiveQueue(services.archiver, self._runner, self)
         self._opener = ExternalOpener(
             services.context.host_environment, services.context.sandboxed, self
@@ -229,6 +255,7 @@ class MainWindow(QMainWindow):
         library.link_requested.connect(self._open_link)
         library.media_requested.connect(self._open_media)
         library.reveal_requested.connect(self._reveal_post)
+        library.profile_download_requested.connect(self._download_profile)
         library.copy_requested.connect(self._copy_text)
         library.copy_media_requested.connect(self._copy_media)
         self._viewer.message.connect(self._toast.show_message)
@@ -258,6 +285,11 @@ class MainWindow(QMainWindow):
         )
         self._update_banner.open_requested.connect(self._open_link)
         self._update_banner.skip_requested.connect(self._skip_release)
+        self._settings_page.export_library_requested.connect(self._export_library)
+        self._transfer_relay.progress.connect(
+            lambda text: self._toast.show_message(text, ToastKind.INFO, 60_000)
+        )
+        self._settings_page.import_library_requested.connect(self._import_library)
         self._settings_page.reveal_data_requested.connect(
             lambda: self._opener.reveal_folder(self._services.context.paths.data)
         )
@@ -373,6 +405,225 @@ class MainWindow(QMainWindow):
         )
         if added and self._services.settings.auto_archive:
             self._submit(added)
+
+    # -- moving the library -------------------------------------------------------------------
+
+    def _reporter(self, verb: str) -> Callable[[int, int], None]:
+        """A progress callback for a background job that shows the percentage, now and then."""
+        relay, shown = self._transfer_relay, [-1]
+
+        def report(done: int, total: int) -> None:
+            percent = done * 100 // max(total, 1)
+            if percent != shown[0]:
+                shown[0] = percent
+                relay.progress.emit(f"{verb}… {percent}%")
+
+        return report
+
+    def _export_library(self) -> None:
+        if self._moving_library:
+            self._toast.show_message("The library is being moved already.", ToastKind.ERROR)
+            return
+        folder = self._services.context.paths.data / "exports"
+        folder.mkdir(mode=0o700, parents=True, exist_ok=True)
+        suggested = folder / f"yamori-library-{datetime.now():%Y-%m-%d}{SUFFIX}"
+        path, _ = QFileDialog.getSaveFileName(
+            self,
+            "Export library",
+            str(suggested),
+            f"Yamori library (*{SUFFIX})",
+            options=QFileDialog.Option.DontUseNativeDialog,
+        )
+        if not path:
+            return
+        self._moving_library = True
+        self._toast.show_message("Exporting library…", ToastKind.INFO, 60_000)
+        services = self._services
+        report = self._reporter("Exporting library")
+        self._io.submit(
+            lambda: export_library(
+                services.repository, services.media_store, Path(path), progress=report
+            ),
+            self._on_exported,
+            self._on_transfer_failed,
+        )
+
+    def _on_exported(self, summary: ExportSummary) -> None:
+        self._moving_library = False
+        noun = "post" if summary.posts == 1 else "posts"
+        self._toast.show_message(
+            f"Exported {summary.posts} {noun} ({file_size(summary.size)}) to {summary.path.name}.",
+            ToastKind.SUCCESS,
+            6000,
+        )
+
+    def _import_library(self, replace: bool) -> None:
+        if self._moving_library:
+            self._toast.show_message("The library is being moved already.", ToastKind.ERROR)
+            return
+        if replace and (self._queue.busy or self._awaiting or self._checking):
+            self._toast.show_message(
+                "Wait until the queue has finished, then replace the library.", ToastKind.ERROR
+            )
+            return
+        paths = self._services.context.paths
+        start = paths.data / "exports"
+        path, _ = QFileDialog.getOpenFileName(
+            self,
+            "Replace library with" if replace else "Import library",
+            str(start if start.is_dir() else paths.inbox),
+            f"Yamori library (*{SUFFIX} {DATABASE_NAME});;All files (*)",
+            options=QFileDialog.Option.DontUseNativeDialog | QFileDialog.Option.ReadOnly,
+        )
+        if not path:
+            return
+        chosen = Path(path)
+        if chosen.resolve() in {paths.database.resolve(), paths.data.resolve()}:
+            self._toast.show_message("That is this library.", ToastKind.ERROR)
+            return
+        self._moving_library = True
+        self._toast.show_message("Reading the library…", ToastKind.INFO, 60_000)
+        parser = self._services.parser
+
+        def load() -> tuple[LibrarySource, LibraryManifest]:
+            source = open_source(chosen)
+            try:
+                return source, source.read_manifest(parser)
+            except BaseException:
+                source.close()
+                raise
+
+        self._io.submit(load, partial(self._confirm_import, replace), self._on_transfer_failed)
+
+    def _confirm_import(self, replace: bool, loaded: tuple[LibrarySource, LibraryManifest]) -> None:
+        source, manifest = loaded
+        repository = self._services.repository
+        current = repository.post_keys()
+        new, already = plan_import(manifest, set() if replace else current)
+        total = len(manifest.posts)
+        stamp = datetime.now().strftime("%Y-%m-%d-%H%M%S")
+        backup = self._services.context.paths.data / f"replaced-{stamp}"
+        box = QMessageBox(self)
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.setStandardButtons(QMessageBox.StandardButton.Cancel | QMessageBox.StandardButton.Yes)
+        box.setDefaultButton(QMessageBox.StandardButton.Cancel)
+        if replace:
+            box.setIcon(QMessageBox.Icon.Warning)
+            box.setWindowTitle("Replace library")
+            box.setText(
+                f"Replace your library ({len(current)} posts) with {source.label} ({total} posts)?"
+            )
+            box.setInformativeText(
+                f"Your current library is moved to data/{backup.name} first, so nothing is "
+                "lost. You can import it back from there, or delete that folder once you no "
+                "longer need it. Settings stay as they are."
+            )
+            box.button(QMessageBox.StandardButton.Yes).setText("Replace library")
+        else:
+            box.setIcon(QMessageBox.Icon.Question)
+            box.setWindowTitle("Import library")
+            box.setText(f"Add {new} new post{'s' * (new != 1)} from {source.label}?")
+            box.setInformativeText(
+                f"{already} of its {total} posts are in your library already and stay as they "
+                "are. Favorites, folders and followed boards are combined."
+            )
+            box.button(QMessageBox.StandardButton.Yes).setText(
+                f"Import {new} post{'s' * (new != 1)}" if new else "Combine folders"
+            )
+        if box.exec() != QMessageBox.StandardButton.Yes:
+            source.close()
+            self._moving_library = False
+            self._toast.hide()
+            return
+        services = self._services
+        busy = {link_id for link_id in current if self._queue.is_active(link_id)}
+        report = self._reporter("Replacing library" if replace else "Importing library")
+        report(0, 1)
+
+        def run() -> ImportSummary:
+            try:
+                return import_library(
+                    source,
+                    manifest,
+                    services.repository,
+                    services.media_store,
+                    max_file_bytes=services.settings.max_media_bytes,
+                    replace_into=backup if replace else None,
+                    busy=busy,
+                    progress=report,
+                )
+            finally:
+                source.close()
+
+        self._io.submit(run, self._on_imported, self._on_transfer_failed)
+
+    def _on_imported(self, summary: ImportSummary) -> None:
+        self._moving_library = False
+        repository = self._services.repository
+        self._library.set_folders(repository.folders())
+        self._library.set_entries(repository.entries())
+        self._refresh_queue()
+        self._refresh_boards()
+        parts = [f"{summary.added} post{'s' * (summary.added != 1)} imported"]
+        if summary.already:
+            parts.append(f"{summary.already} already here")
+        if summary.missing_files:
+            parts.append(f"{summary.missing_files} files missing or unreadable")
+        if summary.skipped:
+            parts.append(f"{summary.skipped} skipped while downloading")
+        text = ", ".join(parts) + "."
+        if summary.backup is not None:
+            text += f" The old library is in data/{summary.backup.name}."
+        self._toast.show_message(text, ToastKind.SUCCESS, 8000)
+        if self._services.settings.auto_archive:
+            self._archive_pending()
+
+    def _on_transfer_failed(self, error: Exception) -> None:
+        self._moving_library = False
+        message = (
+            str(error)
+            if isinstance(error, LibraryTransferError | OSError)
+            else f"Unexpected error: {error}"
+        )
+        self._toast.show_message(message, ToastKind.ERROR, 8000)
+
+    # -- profiles ----------------------------------------------------------------------------
+
+    def _download_profile(self, author: Author) -> None:
+        key = author.handle.casefold()
+        dialog = self._profile_dialogs.get(key)
+        if dialog is None:
+            dialog = ProfileDownloadDialog(
+                author,
+                self._lister,
+                self._services.repository,
+                self._scans,
+                fxtwitter_off=self._services.settings.fxtwitter is FxTwitterMode.OFF,
+                parent=self,
+            )
+            dialog.queue_requested.connect(partial(self._queue_profile_posts, author.handle))
+            dialog.finished.connect(partial(self._forget_profile_dialog, key))
+            self._profile_dialogs[key] = dialog
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
+
+    def _forget_profile_dialog(self, key: str, _result: int = 0) -> None:
+        dialog = self._profile_dialogs.pop(key, None)
+        if dialog is not None:
+            dialog.deleteLater()
+
+    def _queue_profile_posts(self, handle: str, links: list[PostLink]) -> None:
+        repository = self._services.repository
+        added = {link.post_id for link in repository.enqueue(links, "profile")}
+        repository.revive(link.post_id for link in links if link.post_id not in added)
+        self._refresh_queue()
+        count = len(links)
+        self._toast.show_message(
+            f"{count} post{'s' * (count != 1)} from @{handle} queued.", ToastKind.SUCCESS
+        )
+        if self._services.settings.auto_archive:
+            self._submit(links)
 
     # -- Pinterest window --------------------------------------------------------------------
 
@@ -871,6 +1122,9 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._pinterest.close()
+        for dialog in list(self._profile_dialogs.values()):
+            dialog.close()
+        self._scans.shutdown()
         self._runner.shutdown()
         self._io.shutdown()
         self._images.loader.shutdown()

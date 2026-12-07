@@ -1,0 +1,105 @@
+{
+  "code": 200,
+  "results": [
+    {
+      "type": "status",
+      "id": "1900000000000000005",
+      "text": "Pinned sketch",
+      "created_timestamp": 1764590400,
+      "author": {
+        "screen_name": "example_user"
+      },
+      "reposted_by": null,
+      "replying_to": null,
+      "media": {
+        "all": [
+          {
+            "type": "photo",
+            "url": "https://pbs.twimg.com/media/a.jpg"
+          }
+        ]
+      }
+    },
+    {
+      "type": "status",
+      "id": "1900000000000000004",
+      "text": "",
+      "created_timestamp": 1764504000,
+      "author": {
+        "screen_name": "example_user"
+      },
+      "reposted_by": null,
+      "replying_to": null,
+      "media": {
+        "all": [
+          {
+            "type": "video",
+            "url": "https://video.twimg.com/v.mp4"
+          },
+          {
+            "type": "photo",
+            "url": "https://pbs.twimg.com/media/b.jpg"
+          }
+        ]
+      }
+    },
+    {
+      "type": "status",
+      "id": "1900000000000000003",
+      "text": "Someone else's post",
+      "created_timestamp": 1764417600,
+      "author": {
+        "screen_name": "other_user"
+      },
+      "reposted_by": {
+        "screen_name": "example_user"
+      },
+      "replying_to": null,
+      "media": {
+        "all": [
+          {
+            "type": "gif",
+            "url": "https://video.twimg.com/g.mp4"
+          }
+        ]
+      }
+    },
+    {
+      "type": "status",
+      "id": "1900000000000000002",
+      "text": "@other_user agreed",
+      "created_timestamp": 1764331200,
+      "author": {
+        "screen_name": "example_user"
+      },
+      "reposted_by": null,
+      "replying_to": "other_user",
+      "media": null
+    },
+    {
+      "type": "status",
+      "id": "1900000000000000001",
+      "text": "2/ and the thread goes on",
+      "created_timestamp": 1764244800,
+      "author": {
+        "screen_name": "example_user"
+      },
+      "reposted_by": null,
+      "replying_to": "example_user"
+    },
+    {
+      "type": "status",
+      "id": "not-a-number",
+      "text": "broken",
+      "created_timestamp": 1,
+      "author": {
+        "screen_name": "example_user"
+      }
+    },
+    "junk"
+  ],
+  "cursor": {
+    "top": "DAAB-top",
+    "bottom": "DAABCgABHY8bbQ1___0KAAIdfnp3UBdgswgAAwAAAAIAAA"
+  }
+}

@@ -22,7 +22,7 @@ from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final, Literal
+from typing import IO, Any, Final, Literal
 
 from yamori.fsutil import atomic_write_json
 from yamori.net.http import MEDIA_HOSTS, SafeHttpClient
@@ -111,6 +111,40 @@ class StagingArea:
         (self.path / name).chmod(0o600)
         return name
 
+    def receive(
+        self, source: IO[bytes], name: str, allowed: frozenset[str], max_bytes: int
+    ) -> bool:
+        """Copy a file from another library in under `name`, if its content fits the name.
+
+        The bytes have to be one of the `allowed` kinds of content, with the extension the
+        name has. Anything else is left out and False is returned.
+        """
+        if not _LOCAL_NAME.fullmatch(name):
+            return False
+        partial = self.path / f".{name}.part"
+        partial.unlink(missing_ok=True)
+        try:
+            written = 0
+            with partial.open("xb") as sink:
+                while chunk := source.read(1 << 16):
+                    written += len(chunk)
+                    if written > max_bytes:
+                        return False
+                    sink.write(chunk)
+            with partial.open("rb") as handle:
+                detected = sniff_format(handle.read(16))
+            if (
+                detected is None
+                or detected.content not in allowed
+                or name.rsplit(".", 1)[1] != detected.extension
+            ):
+                return False
+            partial.replace(self.path / name)
+            (self.path / name).chmod(0o600)
+            return True
+        finally:
+            partial.unlink(missing_ok=True)
+
     def read_sidecar(self) -> dict[str, Any]:
         document = json.loads((self.path / SIDECAR_NAME).read_text(encoding="utf-8"))
         if not isinstance(document, dict):
@@ -174,6 +208,16 @@ class MediaStore:
             return False
         shutil.rmtree(target)
         return True
+
+    def retire_all(self, destination: Path) -> int:
+        """Move every archived post folder into `destination`; return how many moved."""
+        destination.mkdir(mode=0o700, parents=True, exist_ok=True)
+        moved = 0
+        for entry in self._root.iterdir():
+            if entry.is_dir() and not entry.is_symlink() and _POST_ID.fullmatch(entry.name):
+                entry.replace(destination / entry.name)
+                moved += 1
+        return moved
 
     def size_on_disk(self) -> int:
         return sum(p.stat().st_size for p in self._root.rglob("*") if p.is_file())

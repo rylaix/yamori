@@ -164,6 +164,32 @@ Yamori reads an export because Telegram's local database is encrypted with your 
 and opening it would mean holding your session. The export works the same for the native
 package, Flatpak, AppImage and Snap.
 
+### Saving a whole profile
+
+Open any saved post from X and press **Download posts** next to the author's name. The window
+that opens lets you choose what to keep: posts with photos, videos or GIFs, text-only posts,
+reposts and replies, a date range, and how many of the newest matching posts to take. **Find
+posts** goes through the profile, newest first, and shows how many posts match and how many
+are already in your library. **Download** puts the rest in the queue, where they are saved like
+any other link.
+
+X shows profile timelines only to signed-in visitors, so the list of posts comes from FxTwitter.
+It sees which profile you look up. If FxTwitter is turned off in Settings, the window asks
+before using it for that one list.
+
+### Moving your library
+
+Settings → **Library** has three buttons. **Export** saves every post with its media,
+favorites, folders and followed boards into one `.yamori` file (a zip). **Import** adds the
+posts of such a file, or of another copy of Yamori (pick its `data/library.sqlite3`), to
+yours; posts you already have stay as they are, and favorites, folders and boards are combined.
+**Replace** swaps your library for another one. Before it does, your current library is moved
+to `data/replaced-<date>/`, so you can import it back from there or delete it later.
+
+An imported library is read like any other outside data: the index is parsed in a parser
+process, and a media file is copied only if a post refers to it and its content matches its
+name. Settings are not part of an export.
+
 ### Browsing Pinterest
 
 The **Pinterest** button on the left opens Pinterest's own site in a window of its own.
@@ -194,13 +220,13 @@ In the smaller AppImage, pin links still work, but the Pinterest button is disab
 | | Source | When |
 |:-:|---|---|
 | 1 | X's embed endpoint (`cdn.syndication.twimg.com`) | First-party and anonymous. Always tried first. |
-| 2 | FxTwitter (`api.fxtwitter.com`) | A third party, used by default only when X refuses a post. Settings → *Use FxTwitter*: never, as fallback, or preferred. |
+| 2 | FxTwitter (`api.fxtwitter.com`) | A third party, used by default only when X refuses a post. Settings → *Use FxTwitter*: never, as fallback, or preferred. Also lists a profile's posts for **Download posts**. |
 | 3 | Wayback Machine (`web.archive.org`) | The last resort for deleted, suspended or restricted posts. If archive.org saved the post's page while it was public, Yamori recovers its text, author and photos. Videos, quotes and engagement counts can't be recovered. |
 | 4 | Pinterest pin pages (`www.pinterest.com`, `pin.it`) | Every pin. Fetched anonymously, or through the Pinterest window with your Pinterest session once you have used it. Board sync also goes through the window. |
 
 Media comes from X's own CDN (`pbs.twimg.com`, `video.twimg.com`), Pinterest's (`i.pinimg.com`,
 `v1.pinimg.com`), or from archive.org's copy for recovered posts. Third parties see which post
-IDs you look up; nothing else is sent.
+IDs and, for **Download posts**, which profiles you look up; nothing else is sent.
 
 <br>
 
@@ -213,7 +239,7 @@ IDs you look up; nothing else is sent.
 | Executing content | Nothing from a post, export or API is ever executed or auto-opened. Text is HTML-escaped, and names, bios and errors are always rendered as plain text. Links in rendered text point at an opaque side table, so Qt can't follow them by itself. |
 | Opening links | Every link goes through a safety check and a confirmation dialog. Non-web schemes (`javascript:`, `file:`, …), credentials in URLs and invisible or bidi characters are refused. Look-alike Unicode domains (shown as punycode), raw IPs, plain HTTP, odd ports and link shorteners need an extra "I understand" tick. |
 | Network | HTTPS only, to an allowlist of hosts, checked on every redirect hop. Downloads are size-capped while streaming. `~/.netrc` and proxy environment variables are ignored. Yamori itself keeps no cookies, accounts or API keys; the optional Pinterest window keeps its own Pinterest session in its own folder. The update check reads one small JSON file from `api.github.com` and only ever links to this repository's releases page. |
-| Parsing | Everything that comes from the network or an export file is read in separate parser processes: post data from X, FxTwitter, the Wayback Machine and Pinterest, Telegram exports, the update check, and every image. Before it reads anything, a parser process loses access to all files, sockets and other programs (Landlock and seccomp, where the kernel has them). The app checks each reply before using it: posts against the strict domain models, images as raw pixels whose size must match. Video playback is the exception: Qt Multimedia decodes videos inside the app. |
+| Parsing | Everything that comes from the network or an export file is read in separate parser processes: post data from X, FxTwitter, the Wayback Machine and Pinterest, Telegram exports, imported libraries, the update check, and every image. Before it reads anything, a parser process loses access to all files, sockets and other programs (Landlock and seccomp, where the kernel has them). The app checks each reply before using it: posts against the strict domain models, images as raw pixels whose size must match. Video playback is the exception: Qt Multimedia decodes videos inside the app. |
 | Downloaded files | Content is verified by magic bytes. File names and extensions are always generated by Yamori. Posts are built in a staging folder and swapped in atomically. Image decoding is memory-capped against decompression bombs. |
 | Portability | All state (`.venv`, caches, `data/`, Qt, fontconfig and Mesa caches via redirected XDG dirs, TMPDIR) lives in this folder. Nothing is written to `$HOME` or system paths. |
 | Supply chain | Three direct runtime dependencies (PySide6, httpx, pydantic), pinned in `requirements.lock` with SHA-256 hashes and installed with `--require-hashes --only-binary=:all:`, so no build scripts run. |
