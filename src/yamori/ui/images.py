@@ -172,6 +172,11 @@ def _cover_key(path: Path, size: QSize, ratio: float, radius: float) -> tuple[ob
     return ("cover", str(path), size.width(), size.height(), ratio, radius)
 
 
+def _image_of(key: tuple[object, ...]) -> tuple[object, ...]:
+    """A cover key without its size: ("cover", path, ratio, radius)."""
+    return (key[0], key[1], key[4], key[5])
+
+
 def render_cover(path: Path, size: QSize, ratio: float, radius: float = 0) -> QImage | None:
     """Decode and crop `path` to fill `size`. Uses only QImage, so it is thread-safe."""
     if size.isEmpty():
@@ -291,6 +296,7 @@ class ImageCache:
         self._budget = budget_bytes
         self._used = 0
         self._entries: OrderedDict[tuple[object, ...], QPixmap] = OrderedDict()
+        self._latest: dict[tuple[object, ...], tuple[object, ...]] = {}  # newest cover per image
 
     def _get(self, key: tuple[object, ...]) -> QPixmap | None:
         found = self._entries.get(key)
@@ -302,9 +308,13 @@ class ImageCache:
         cost = value.width() * value.height() * 4
         self._entries[key] = value
         self._used += cost
+        if key[0] == "cover":
+            self._latest[_image_of(key)] = key
         while self._used > self._budget and len(self._entries) > 1:
-            _, evicted = self._entries.popitem(last=False)
+            old, evicted = self._entries.popitem(last=False)
             self._used -= evicted.width() * evicted.height() * 4
+            if old[0] == "cover" and self._latest.get(_image_of(old)) == old:
+                del self._latest[_image_of(old)]
         return value
 
     def cover(self, path: Path, size: QSize, ratio: float, radius: float = 0) -> QPixmap | None:
@@ -323,6 +333,11 @@ class ImageCache:
         """The cached cover, or None without decoding anything."""
         return self._get(_cover_key(path, size, ratio, radius))
 
+    def stand_in(self, path: Path, ratio: float, radius: float = 0) -> QPixmap | None:
+        """The newest cached cover of `path` at any size, to scale while the right one decodes."""
+        key = self._latest.get(("cover", str(path), ratio, radius))
+        return self._entries.get(key) if key is not None else None
+
     def request(
         self, path: Path, size: QSize, ratio: float, radius: float = 0, *, urgent: bool = True
     ) -> None:
@@ -337,6 +352,7 @@ class ImageCache:
 
     def clear(self) -> None:
         self._entries.clear()
+        self._latest.clear()
         self._used = 0
 
     def avatar(self, path: Path | None, name: str, diameter: int, ratio: float) -> QPixmap:

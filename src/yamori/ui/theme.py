@@ -14,10 +14,11 @@ from __future__ import annotations
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from string import Template
-from typing import Final
+from typing import Any, Final
 
+from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QFontDatabase, QPalette
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMenu, QProxyStyle, QStyleFactory
 
 FONT_DIR: Final = Path(__file__).with_name("fonts")
 BODY_FAMILIES: Final = ("DM Sans", "Inter", "Noto Sans", "DejaVu Sans")
@@ -306,7 +307,7 @@ def display_font(point_size: float, weight: QFont.Weight = QFont.Weight.Bold) ->
 
 
 def apply_theme(app: QApplication) -> None:
-    app.setStyle("Fusion")
+    app.setStyle(_Style(QStyleFactory.create("Fusion")))
     register_fonts()
 
     font = QFont()
@@ -339,3 +340,21 @@ def apply_theme(app: QApplication) -> None:
     )
     app.setPalette(palette)
     app.setStyleSheet(_STYLESHEET.substitute(asdict(TOKENS)))
+
+
+class _Style(QProxyStyle):
+    """Fusion, with menus that show their rounded corners.
+
+    The stylesheet rounds every menu, but a menu is a window of its own and the system fills
+    that window edge to edge, so the corners came out square. A see-through window leaves only
+    the rounded shape. It has to be set before the menu's window exists, which polishing is.
+    """
+
+    # Qt calls this for widgets, palettes and the application alike.
+    def polish(self, target: Any) -> Any:
+        if isinstance(target, QMenu) and not target.testAttribute(
+            Qt.WidgetAttribute.WA_TranslucentBackground
+        ):
+            target.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
+            target.setWindowFlag(Qt.WindowType.NoDropShadowWindowHint)
+        return super().polish(target)
