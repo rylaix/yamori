@@ -27,6 +27,17 @@ def test_fedcm_joins_features_that_are_already_off(monkeypatch: pytest.MonkeyPat
     assert "--no-sandbox" not in flags
 
 
+def test_webauthn_is_off_so_apple_sign_in_reaches_the_password_step(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("QTWEBENGINE_CHROMIUM_FLAGS", "--disable-blink-features=Foo")
+    main._harden_environment()
+    flags = os.environ["QTWEBENGINE_CHROMIUM_FLAGS"].split()
+    assert [f for f in flags if f.startswith("--disable-blink-features=")] == [
+        "--disable-blink-features=Foo,WebAuth"
+    ]
+
+
 def test_window_follows_yamoris_animation_setting(monkeypatch: pytest.MonkeyPatch) -> None:
     from yamori.ui import motion
     from yamori.ui.site_window import _environment

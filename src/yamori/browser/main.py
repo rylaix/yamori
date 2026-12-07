@@ -36,7 +36,12 @@ def _harden_environment() -> None:
     # Google's "Continue with Google" button tries FedCM first. QtWebEngine has the API but
     # can't complete it, so the click did nothing. Without it, the button opens Google's
     # sign-in window as it does in other browsers.
-    _disable_feature(flags, "FedCm")
+    _disable(flags, "--disable-features", "FedCm")
+    # Passkeys can't work here: QtWebEngine has no authenticator to offer and never answers
+    # PublicKeyCredential.getClientCapabilities(). Apple's sign-in waits for that answer
+    # before it moves on, so Continue spun forever. Without WebAuthn, sign-in pages fall back
+    # to the password step.
+    _disable(flags, "--disable-blink-features", "WebAuth")
     # Ask sites for their dark look, to match Yamori.
     flags.append("--blink-settings=preferredColorScheme=0")
     # WebRTC may not reveal local addresses; there is no use for it here.
@@ -44,13 +49,13 @@ def _harden_environment() -> None:
     os.environ["QTWEBENGINE_CHROMIUM_FLAGS"] = " ".join(flags)
 
 
-def _disable_feature(flags: list[str], name: str) -> None:
-    """Add `name` to the disabled Chromium features. Only the last such flag would count."""
+def _disable(flags: list[str], switch: str, name: str) -> None:
+    """Add `name` to the list `switch` turns off. Only the last such flag would count."""
     for index, flag in enumerate(flags):
-        if flag.startswith("--disable-features="):
+        if flag.startswith(f"{switch}="):
             flags[index] = f"{flag},{name}"
             return
-    flags.append(f"--disable-features={name}")
+    flags.append(f"{switch}={name}")
 
 
 def main(storage: str, background: bool = False, site: str = "pinterest") -> int:

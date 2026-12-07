@@ -42,6 +42,8 @@ _SIGN_IN: Final[dict[str, Purpose]] = {
     "appleid.apple.com": Purpose.APPLE,
     "appleid.cdn-apple.com": Purpose.APPLE,
     "idmsa.apple.com": Purpose.APPLE,
+    "www.apple.com": Purpose.APPLE,
+    "is1-ssl.mzstatic.com": Purpose.APPLE,
     "www.facebook.com": Purpose.FACEBOOK,
     "m.facebook.com": Purpose.FACEBOOK,
     "connect.facebook.net": Purpose.FACEBOOK,
