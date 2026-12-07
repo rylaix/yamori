@@ -8,7 +8,7 @@ import json
 import pytest
 
 from yamori.browser import bridge
-from yamori.browser.policy import Purpose, board_url, classify, pin_on_page
+from yamori.browser.policy import Purpose, board_url, classify, classify_x, pin_on_page
 
 
 @pytest.mark.parametrize(
@@ -60,6 +60,7 @@ def test_finds_the_pin_of_a_pin_page() -> None:
     "message",
     [
         bridge.PinsFound(("1", "20"), 3),
+        bridge.PostsFound(("2129651839171780983", "20")),
         bridge.PinPage("20", b"<html>pin</html>"),
         bridge.PinsMissing(("20", "21")),
         bridge.FollowBoard("https://www.pinterest.com/someone/art-refs/", "Art refs"),
@@ -153,3 +154,52 @@ def test_board_messages_need_a_canonical_board() -> None:
         ("https://www.pinterest.com/a/b/",),
     )
     assert bridge.parse_command(b"scan https://example.com/a/b/") is None
+
+
+@pytest.mark.parametrize(
+    ("url", "purpose"),
+    [
+        ("https://x.com/home", Purpose.X),
+        ("https://x.com/i/api/graphql/abc/HomeTimeline", Purpose.X),
+        ("https://api.x.com/1.1/account/settings.json", Purpose.X),
+        ("https://twitter.com/NASA", Purpose.X),
+        ("https://pbs.twimg.com/media/a.jpg", Purpose.X_MEDIA),
+        ("https://video.twimg.com/ext_tw_video/1/pu/vid/a.mp4", Purpose.X_MEDIA),
+        ("https://abs.twimg.com/responsive-web/client-web/main.js", Purpose.X_MEDIA),
+        ("https://client-api.arkoselabs.com/v2/api.js", Purpose.X_CHECK),
+        ("https://accounts.google.com/gsi/client", Purpose.GOOGLE),
+        ("https://appleid.apple.com/auth/authorize", Purpose.APPLE),
+    ],
+)
+def test_x_window_allows_x_and_sign_in(url: str, purpose: Purpose) -> None:
+    assert classify_x(url) is purpose
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://x.com/home",
+        "https://x.com/i/api/1.1/jot/client_event.json",
+        "https://analytics.x.com/",
+        "https://ads-api.x.com/",
+        "https://x.com.evil.example/",
+        "https://evil.twimg.com.example/",
+        "https://t.co/abc",
+        "https://www.facebook.com/login",
+        "https://www.pinterest.com/",
+        "https://example.com/",
+    ],
+)
+def test_x_window_blocks_everything_else(url: str) -> None:
+    assert classify_x(url) is None
+
+
+def test_pinterest_window_does_not_load_x() -> None:
+    assert classify("https://x.com/home") is None
+
+
+@pytest.mark.parametrize(
+    "ids", [["0"], ["9223372036854775808"], ["12a"], [1], ["99999999999999999999"]]
+)
+def test_bad_post_ids_are_dropped(ids: list[object]) -> None:
+    assert bridge.decode(_line({"type": "posts", "ids": ids})) is None

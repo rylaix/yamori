@@ -40,7 +40,7 @@ from PySide6.QtWidgets import (
 
 from yamori.browser import bridge
 from yamori.config import FxTwitterMode, Settings
-from yamori.domain.links import PostLink, extract_post_links, pin_link
+from yamori.domain.links import PostLink, extract_post_links, parse_post_link, pin_link
 from yamori.domain.models import ArchivedPost, Author
 from yamori.providers.timeline import ProfileLister
 from yamori.services.archiver import ArchiveOutcome, Archiver, needs_animation_upgrade
@@ -72,10 +72,10 @@ from yamori.ui.media_viewer import MediaViewer
 from yamori.ui.pages.library import LibraryPage
 from yamori.ui.pages.queue import QueuePage
 from yamori.ui.pages.settings import SettingsPage
-from yamori.ui.pinterest import PinterestWindow
-from yamori.ui.pinterest import available as pinterest_available
 from yamori.ui.post_view import ViewerItem, ViewerRequest
 from yamori.ui.profile_download import ProfileDownloadDialog
+from yamori.ui.site_window import SiteWindow
+from yamori.ui.site_window import available as site_windows_available
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import StarfieldRail, Toast, ToastKind, UpdateBanner
 from yamori.ui.workers import ArchiveQueue, BackgroundRunner
@@ -128,7 +128,9 @@ class MainWindow(QMainWindow):
         self._update_timer = QTimer(self)
         self._update_timer.setInterval(_UPDATE_INTERVAL_MS)
         self._update_timer.timeout.connect(self._check_updates)
-        self._pinterest = PinterestWindow(services.context.paths.runtime / "pinterest", self)
+        runtime = services.context.paths.runtime
+        self._pinterest = SiteWindow(runtime / "pinterest", "pinterest", "Pinterest", self)
+        self._x_window = SiteWindow(runtime / "x", "x", "X", self)
         self._awaiting: set[str] = set()  # pins whose page the Pinterest window is fetching
         self._checking: set[str] = set()  # followed boards the window is scrolling through
         self._boards_dialog: BoardsDialog | None = None
@@ -157,7 +159,7 @@ class MainWindow(QMainWindow):
         if services.settings.auto_archive:
             QTimer.singleShot(400, self._archive_pending)
         QTimer.singleShot(1200, self._upgrade_legacy_gifs)
-        if pinterest_available():
+        if site_windows_available():
             QTimer.singleShot(_FIRST_BOARD_SYNC_MS, self._check_boards)
             self._board_timer.start()
         if services.settings.check_updates:
@@ -211,6 +213,7 @@ class MainWindow(QMainWindow):
             rail_layout.addWidget(entry, alignment=Qt.AlignmentFlag.AlignHCenter)
         rail_layout.addSpacing(10)
         rail_layout.addWidget(self._pinterest_button(), alignment=Qt.AlignmentFlag.AlignHCenter)
+        rail_layout.addWidget(self._x_button(), alignment=Qt.AlignmentFlag.AlignHCenter)
         rail_layout.addStretch(1)
         shield = QLabel()
         sandboxed = self._services.context.sandboxed
@@ -242,12 +245,28 @@ class MainWindow(QMainWindow):
         entry.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
         entry.setFixedSize(64, 60)
         entry.setCursor(Qt.CursorShape.PointingHandCursor)
-        if pinterest_available():
+        if site_windows_available():
             entry.setToolTip("Browse Pinterest and save pins and boards")
             entry.clicked.connect(self._pinterest.show)
         else:
             entry.setEnabled(False)
             entry.setToolTip("This build of Yamori does not include the Pinterest window")
+        return entry
+
+    def _x_button(self) -> QToolButton:
+        entry = QToolButton()
+        entry.setText("X")
+        entry.setIcon(icons.icon("reply", TOKENS.muted, active=TOKENS.text, size=22))
+        entry.setIconSize(QSize(22, 22))
+        entry.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextUnderIcon)
+        entry.setFixedSize(64, 60)
+        entry.setCursor(Qt.CursorShape.PointingHandCursor)
+        if site_windows_available():
+            entry.setToolTip("Browse X, signed in or not, and save posts")
+            entry.clicked.connect(self._x_window.show)
+        else:
+            entry.setEnabled(False)
+            entry.setToolTip("This build of Yamori does not include the X window")
         return entry
 
     def _connect(self) -> None:
@@ -309,6 +328,14 @@ class MainWindow(QMainWindow):
             )
         )
         self._pinterest.failed.connect(lambda text: self._toast.show_message(text, ToastKind.ERROR))
+        self._x_window.posts_found.connect(self._on_x_posts)
+        self._x_window.open_requested.connect(self._open_link)
+        self._x_window.signed_out.connect(
+            lambda: self._toast.show_message(
+                "Signed out of X. The window's cookies and cache are deleted.", ToastKind.SUCCESS
+            )
+        )
+        self._x_window.failed.connect(lambda text: self._toast.show_message(text, ToastKind.ERROR))
 
         self._queue.outcome.connect(self._on_outcome)
         self._queue.progress.connect(self._queue_page.set_progress)
@@ -641,14 +668,36 @@ class MainWindow(QMainWindow):
         known = {link.post_id for link in added}
         revived = repository.revive(link.post_id for link in links if link.post_id not in known)
         retry = {*known, *revived}
-        already = len(links) - len(retry)
-        detail = f" ({already} already in your library)" if already else ""
-        self._toast.show_message(
-            f"{len(retry)} pin{'s' * (len(retry) != 1)} queued{detail}.", ToastKind.SUCCESS
-        )
+        self._announce_queued(links, retry, "pin")
         self._refresh_queue()
         if retry and self._services.settings.auto_archive:
             self._submit([link for link in links if link.post_id in retry])
+
+    def _on_x_posts(self, found: bridge.PostsFound) -> None:
+        candidates = (parse_post_link(f"https://x.com/i/status/{i}") for i in found.ids)
+        links = [link for link in candidates if link is not None]
+        repository = self._services.repository
+        known = {link.post_id for link in repository.enqueue(links, "x-window")}
+        revived = repository.revive(link.post_id for link in links if link.post_id not in known)
+        retry = {*known, *revived}
+        self._announce_queued(links, retry, "post")
+        self._refresh_queue()
+        if retry and self._services.settings.auto_archive:
+            self._submit([link for link in links if link.post_id in retry])
+
+    def _announce_queued(self, links: list[PostLink], queued: set[str], noun: str) -> None:
+        """Say how many of `links` were queued, and where the others already are."""
+        others = [link.post_id for link in links if link.post_id not in queued]
+        states = self._services.repository.states(others)
+        saved = sum(1 for key in others if states.get(key) is LinkState.ARCHIVED)
+        waiting = len(others) - saved
+        notes = [f"{saved} already in your library"] if saved else []
+        if waiting:
+            notes.append(f"{waiting} already in the queue")
+        detail = f" ({', '.join(notes)})" if notes else ""
+        self._toast.show_message(
+            f"{len(queued)} {noun}{'s' * (len(queued) != 1)} queued{detail}.", ToastKind.SUCCESS
+        )
 
     def _submit(self, links: Iterable[PostLink]) -> None:
         """Archive `links`; pins go through the Pinterest window if it may hold a sign-in.
@@ -658,7 +707,7 @@ class MainWindow(QMainWindow):
         """
         direct: list[PostLink] = []
         via_window: list[PostLink] = []
-        use_window = pinterest_available() and self._pinterest.has_session
+        use_window = site_windows_available() and self._pinterest.has_session
         for link in links:
             if (
                 use_window
@@ -684,7 +733,7 @@ class MainWindow(QMainWindow):
 
     def _check_boards(self) -> None:
         boards = self._services.repository.boards()
-        if not boards or not pinterest_available():
+        if not boards or not site_windows_available():
             return
         if not self._pinterest.has_session:
             for board in boards:
@@ -1122,6 +1171,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._pinterest.close()
+        self._x_window.close()
         for dialog in list(self._profile_dialogs.values()):
             dialog.close()
         self._scans.shutdown()

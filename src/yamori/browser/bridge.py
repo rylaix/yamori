@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
-"""Messages between the Pinterest window and Yamori.
+"""Messages between the Pinterest or X window and Yamori.
 
 The window writes one message per line to its standard output; everything else it prints is
 ignored. Yamori treats the window as untrusted: each message is size-checked and validated
-here. What can get through is pin IDs, a pin page, the pins found on a board, a board to
-follow, a link to open and a "signed out" notice.
+here. What can get through is pin IDs, X post IDs, a pin page, the pins found on a board, a
+board to follow, a link to open and a "signed out" notice.
 Cookies, passwords and anything else from the browser have no message type at all.
 """
 
@@ -39,6 +39,13 @@ class PinsFound:
     ids: tuple[str, ...]
     hidden: int
     """Pins the page showed without a link (Pinterest does that when signed out)."""
+
+
+@dataclass(frozen=True, slots=True)
+class PostsFound:
+    """X posts the user saved from the X window."""
+
+    ids: tuple[str, ...]
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,13 +96,24 @@ class SignedOut:
     """Cookies and cache were wiped; the window's folder can be deleted once it exits."""
 
 
-Message = PinsFound | PinPage | PinsMissing | FollowBoard | BoardScanned | OpenLink | SignedOut
+Message = (
+    PinsFound
+    | PostsFound
+    | PinPage
+    | PinsMissing
+    | FollowBoard
+    | BoardScanned
+    | OpenLink
+    | SignedOut
+)
 
 
 def encode(message: Message) -> bytes:
     match message:
         case PinsFound(ids, hidden):
             body: dict[str, object] = {"type": "pins", "ids": list(ids), "hidden": hidden}
+        case PostsFound(ids):
+            body = {"type": "posts", "ids": list(ids)}
         case PinPage(pin_id, page):
             body = {"type": "page", "pin": pin_id, "html": base64.b64encode(page).decode()}
         case PinsMissing(ids):
@@ -132,6 +150,8 @@ def decode(line: bytes) -> Message | None:
     match body.get("type"):
         case "pins":
             return _pins(body.get("ids"), body.get("hidden"))
+        case "posts":
+            return _posts(body.get("ids"))
         case "page":
             return _page(body.get("pin"), body.get("html"))
         case "missing":
@@ -183,6 +203,17 @@ def _pins(ids: object, hidden: object) -> PinsFound | None:
     valid = [pin for pin in ids if isinstance(pin, str) and _PIN_ID.fullmatch(pin)]
     count = hidden if isinstance(hidden, int) and not isinstance(hidden, bool) else 0
     return PinsFound(tuple(dict.fromkeys(valid)), max(0, min(count, MAX_PINS)))
+
+
+def _posts(ids: object) -> PostsFound | None:
+    if not isinstance(ids, list) or len(ids) > MAX_PINS:
+        return None
+    valid = [
+        post
+        for post in ids
+        if isinstance(post, str) and _PIN_ID.fullmatch(post) and int(post) < 2**63
+    ]
+    return PostsFound(tuple(dict.fromkeys(valid))) if valid else None
 
 
 def _board(url: object) -> str | None:

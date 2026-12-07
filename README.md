@@ -59,6 +59,8 @@ followed board stays in sync with a folder of its own.
   *Save all here* collects a whole feed or board, and *Follow board* keeps a board in a folder
   of the same name, checked when Yamori starts and every three hours. Pins removed from the
   board on Pinterest stay in your library.
+- The X window does the same for X: X's own site, signed in or not, with a *Save to Yamori*
+  button on every post and *Save all here* for a timeline, profile, list or your bookmarks.
 - The library has a media-first grid, full-text search, photo, video and text filters,
   favourites, folders, batch actions, a lightbox and a video player.
 - The grid reflows from one column to six, the folders panel tucks away, and on narrow windows
@@ -92,8 +94,8 @@ Each [release](https://github.com/rylaix/yamori/releases/latest) has two AppImag
 
 | File | Size | What's in it |
 |---|---|---|
-| `Yamori-<version>-x86_64.AppImage` | about 60 MB | Everything except the Pinterest window. Pin links still work. |
-| `Yamori-<version>-x86_64-pinterest.AppImage` | about 155 MB | The same, plus the Pinterest window (QtWebEngine) for browsing, signing in and board sync. |
+| `Yamori-<version>-x86_64.AppImage` | about 60 MB | Everything except the Pinterest and X windows. Pin and post links still work. |
+| `Yamori-<version>-x86_64-pinterest.AppImage` | about 155 MB | The same, plus the Pinterest and X windows (QtWebEngine) for browsing, signing in and board sync. |
 
 Each one updates only to its own kind, so you can switch by downloading the other.
 
@@ -213,6 +215,24 @@ Once you have used the window, pins are fetched through it, so hidden pins can b
 too. The window needs QtWebEngine: it is in the `-pinterest` AppImage and in source installs.
 In the smaller AppImage, pin links still work, but the Pinterest button is disabled.
 
+### Browsing X
+
+The **X** button opens X's own site the same way. Hover a post and press **Save to Yamori**,
+or open your timeline, a profile, a list or your bookmarks and press **Save all here**: the
+window scrolls through the page and queues every post it passes.
+
+Signing in is optional and works like the Pinterest window. Your password and session stay
+between the window and X, the window can only reach X, its picture and video hosts, X's
+sign-in check and the Google and Apple sign-in pages, and X's tracking requests are blocked.
+The only thing Yamori takes from it is the IDs of the posts you save. Those posts are then
+archived the usual way, without your account, so posts from protected accounts can't be
+archived even when the window shows them. The X window is part of the `-pinterest` AppImage
+and source installs, like the Pinterest window.
+
+Videos don't play in the X window yet. The QtWebEngine Yamori ships has no H.264 decoder, and
+H.264 is the only format X serves. Saved posts still keep their videos, and Yamori's own
+player plays them.
+
 <br>
 
 <img src="docs/branding/readme/h-sources.png" alt="05 · Where posts come from" width="100%">
@@ -238,13 +258,13 @@ IDs and, for **Download posts**, which profiles you look up; nothing else is sen
 |---|---|
 | Executing content | Nothing from a post, export or API is ever executed or auto-opened. Text is HTML-escaped, and names, bios and errors are always rendered as plain text. Links in rendered text point at an opaque side table, so Qt can't follow them by itself. |
 | Opening links | Every link goes through a safety check and a confirmation dialog. Non-web schemes (`javascript:`, `file:`, …), credentials in URLs and invisible or bidi characters are refused. Look-alike Unicode domains (shown as punycode), raw IPs, plain HTTP, odd ports and link shorteners need an extra "I understand" tick. |
-| Network | HTTPS only, to an allowlist of hosts, checked on every redirect hop. Downloads are size-capped while streaming. `~/.netrc` and proxy environment variables are ignored. Yamori itself keeps no cookies, accounts or API keys; the optional Pinterest window keeps its own Pinterest session in its own folder. The update check reads one small JSON file from `api.github.com` and only ever links to this repository's releases page. |
+| Network | HTTPS only, to an allowlist of hosts, checked on every redirect hop. Downloads are size-capped while streaming. `~/.netrc` and proxy environment variables are ignored. Yamori itself keeps no cookies, accounts or API keys; the optional Pinterest and X windows each keep their own session in their own folder. The update check reads one small JSON file from `api.github.com` and only ever links to this repository's releases page. |
 | Parsing | Everything that comes from the network or an export file is read in separate parser processes: post data from X, FxTwitter, the Wayback Machine and Pinterest, Telegram exports, imported libraries, the update check, and every image. Before it reads anything, a parser process loses access to all files, sockets and other programs (Landlock and seccomp, where the kernel has them). The app checks each reply before using it: posts against the strict domain models, images as raw pixels whose size must match. Video playback is the exception: Qt Multimedia decodes videos inside the app. |
 | Downloaded files | Content is verified by magic bytes. File names and extensions are always generated by Yamori. Posts are built in a staging folder and swapped in atomically. Image decoding is memory-capped against decompression bombs. |
 | Portability | All state (`.venv`, caches, `data/`, Qt, fontconfig and Mesa caches via redirected XDG dirs, TMPDIR) lives in this folder. Nothing is written to `$HOME` or system paths. |
 | Supply chain | Three direct runtime dependencies (PySide6, httpx, pydantic), pinned in `requirements.lock` with SHA-256 hashes and installed with `--require-hashes --only-binary=:all:`, so no build scripts run. |
 | Releases | Built by GitHub Actions from a signed tag, with every action pinned to a commit hash. Every build tool the build downloads is checked against a SHA-256, and nothing downloaded is executed while building. The build runs in an isolated reusable workflow and signs its provenance (SLSA Build Level 3, `gh attestation verify`). Publishing waits for the maintainer's approval, release tags can't be moved or deleted, and published releases are immutable. |
-| Pinterest window | A separate QtWebEngine process with Chromium's own sandbox left on, also inside bubblewrap. Requests outside Pinterest and the sign-in pages are blocked before they leave the computer. Downloads, permissions, clipboard access and full screen are refused, and links to other sites go through Yamori's usual check and confirmation. The window's buttons live in a script world Pinterest's scripts can't see. |
+| Pinterest and X windows | Each is a separate QtWebEngine process with Chromium's own sandbox left on, also inside bubblewrap. Requests outside its site and the sign-in pages are blocked before they leave the computer. Downloads, permissions, clipboard access and full screen are refused, and links to other sites go through Yamori's usual check and confirmation. The windows' buttons live in a script world the site's scripts can't see. |
 | Sandbox | `run-sandboxed.sh` and the AppImages: bubblewrap with every namespace unshared except network, `/usr` read-only, a minimal `/etc`, no `/home`, no D-Bus, private `/proc` and `/tmp`, all capabilities dropped. Only the project folder is writable. Inside the sandbox, confirmed links are copied to the clipboard instead of starting a browser. |
 
 ## Is Yamori the right tool?
@@ -272,6 +292,7 @@ data/
     q_avatar.jpg  q_media_01.jpg   (quoted post)
 inbox/                       drop Telegram exports here
 .runtime/pinterest/          the Pinterest window's cookies and cache ("Sign out and wipe" clears it)
+.runtime/x/                  the same for the X window
 ```
 
 </details>
@@ -288,7 +309,7 @@ src/yamori/
   sources/telegram_export.py Telegram Desktop JSON/HTML export reader
   net/http.py                allowlisted, size-capped HTTPS client
   providers/                 X embed, FxTwitter and Wayback strategies, fallback chain; Pinterest
-  browser/                   the Pinterest window: its own process, request policy, message bridge
+  browser/                   the Pinterest and X windows: own process, request policy, message bridge
   isolation/                 confined parser processes for every untrusted input
   storage/                   SQLite repository, media store (staging, sniffing)
   services/                  archiver, GIF conversion, link safety, composition root
