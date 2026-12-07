@@ -176,13 +176,19 @@ QLineEdit, QPlainTextEdit, QComboBox {
     padding: 7px 10px; selection-background-color: $accent_from; selection-color: #ffffff;
 }
 QLineEdit:hover, QComboBox:hover { border-color: $border_strong; }
-QSpinBox {
+QSpinBox, QDateEdit {
     background: $sunken; border: 1px solid $border; border-radius: 11px;
     padding: 0 10px; min-height: 32px; selection-background-color: $accent_from;
 }
-QSpinBox QLineEdit { background: transparent; border: none; padding: 0 0 0 10px; }
+QSpinBox QLineEdit, QDateEdit QLineEdit {
+    background: transparent; border: none; padding: 0 0 0 10px;
+}
 QSpinBox::up-button, QSpinBox::down-button { width: 0; border: none; }
-QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QComboBox:focus { border-color: $accent; }
+QDateEdit::up-button, QDateEdit::down-button { width: 0; border: none; }
+QDateEdit::drop-down { border: none; width: 22px; }
+QLineEdit:focus, QPlainTextEdit:focus, QSpinBox:focus, QDateEdit:focus, QComboBox:focus {
+    border-color: $accent;
+}
 QComboBox::drop-down { border: none; width: 22px; }
 QComboBox QAbstractItemView {
     background: $raised; border: 1px solid $border_strong; selection-background-color: $accent_soft;

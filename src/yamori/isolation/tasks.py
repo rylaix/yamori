@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from collections.abc import Callable, Mapping
 from datetime import datetime
 from typing import Any, Final
@@ -14,10 +15,11 @@ from PySide6.QtGui import QColor, QImage, QImageWriter
 
 from yamori.isolation import imaging
 from yamori.isolation.contract import TaskFailedError, failure, success
-from yamori.providers import fxtwitter, pinterest, syndication, wayback
+from yamori.providers import fxtwitter, pinterest, syndication, timeline, wayback
 from yamori.providers.base import PostUnavailableError, ProviderError
 from yamori.services.updates import read_release
 from yamori.sources.telegram_export import ExportFormatError, read_html_page, read_json_export
+from yamori.storage import library_format
 
 Task = Callable[[Mapping[str, Any], bytes], tuple[dict[str, Any], bytes]]
 
@@ -40,6 +42,21 @@ def _wayback_page(args: Mapping[str, Any], payload: bytes) -> tuple[dict[str, An
     )
     post_id = _text_arg(args, "post_id", r"[0-9]{1,20}")
     return _provider(lambda body: wayback.read_page(body, post_id, snapshot))(args, payload)
+
+
+def _library_manifest(_: Mapping[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+    try:
+        return library_format.read_manifest(payload)
+    except library_format.ManifestError as exc:
+        raise TaskFailedError("library", str(exc)) from exc
+
+
+def _library_database(args: Mapping[str, Any], payload: bytes) -> tuple[dict[str, Any], bytes]:
+    stamp = _text_arg(args, "exported_at", r"[0-9T:.+-]{19,40}")
+    try:
+        return library_format.read_database(payload, datetime.fromisoformat(stamp))
+    except (library_format.ManifestError, ValueError) as exc:
+        raise TaskFailedError("library", str(exc)) from exc
 
 
 def _telegram(read: Callable[[bytes], dict[str, Any]]) -> Task:
@@ -66,9 +83,13 @@ def _text_arg(args: Mapping[str, Any], name: str, pattern: str) -> str:
 TASKS: Final[Mapping[str, Task]] = {
     "x-embed": _provider(syndication.read_response),
     "fxtwitter": _provider(fxtwitter.read_response),
+    "fxtwitter.profile": _provider(timeline.read_profile),
+    "fxtwitter.timeline": _provider(timeline.read_timeline),
     "wayback.cdx": _provider(wayback.read_cdx),
     "pinterest.pin": _provider(pinterest.read_page),
     "wayback.page": _wayback_page,
+    "library.manifest": _library_manifest,
+    "library.database": _library_database,
     "telegram.json": _telegram(read_json_export),
     "telegram.html": _telegram(read_html_page),
     "release": _release,
@@ -113,6 +134,12 @@ _FXTWITTER: Final = (
     b' "name": "N", "screen_name": "n"}, "media": {"all": [{"type": "photo", "url":'
     b' "https://pbs.twimg.com/media/a.jpg"}]}}}'
 )
+_PROFILE: Final = b'{"code": 200, "user": {"screen_name": "n", "name": "N", "tweets": 1}}'
+_TIMELINE: Final = (
+    b'{"code": 200, "results": [{"id": "2", "text": "t", "created_timestamp": 1, "author":'
+    b' {"screen_name": "n"}, "reposted_by": null, "media": {"all": [{"type": "photo"}]}}],'
+    b' "cursor": {"bottom": "DAAB-c_x="}}'
+)
 _PAGE: Final = (
     b"<html><head><title>N (@n) on X</title>"
     b'<meta property="og:url" content="https://x.com/n/status/1494607684670263297">'
@@ -135,6 +162,21 @@ _TELEGRAM: Final = (
 _RELEASE: Final = b'{"tag_name": "v9.9.9", "html_url": "https://example.com/", "body": "# A\\n*b*"}'
 
 
+_LIBRARY: Final = (
+    b'{"format": "yamori-library", "version": 1, "exported_at": "2026-01-01T00:00:00Z"}'
+)
+
+
+def _library_db() -> bytes:
+    """A tiny library database, so reading one works after confinement."""
+    db = sqlite3.connect(":memory:")
+    db.execute("CREATE TABLE posts (post_id TEXT, archived_at TEXT, document TEXT)")
+    db.execute("INSERT INTO posts VALUES ('1', '', '{}')")
+    data = db.serialize()
+    db.close()
+    return bytes(data)
+
+
 def warm_up() -> None:
     """Run every task once on a small sample, so it is fully loaded before confinement."""
     imaging.configure()
@@ -144,6 +186,8 @@ def warm_up() -> None:
         ("x-embed", {}, b'{"__typename": "TweetTombstone"}'),
         ("x-embed", {}, b"<html>not json</html>"),
         ("fxtwitter", {}, _FXTWITTER),
+        ("fxtwitter.profile", {}, _PROFILE),
+        ("fxtwitter.timeline", {}, _TIMELINE),
         ("pinterest.pin", {}, _PIN_PAGE),
         ("pinterest.pin", {}, b"<html>no pin</html>"),
         ("wayback.cdx", {}, b'[["timestamp", "original"], ["20220218094044", "https://x.com/"]]'),
@@ -153,6 +197,8 @@ def warm_up() -> None:
              "original": "https://twitter.com/n/status/1494607684670263297"},
             _PAGE,
         ),
+        ("library.manifest", {}, _LIBRARY),
+        ("library.database", {"exported_at": "2026-01-01T00:00:00+00:00"}, _library_db()),
         ("telegram.json", {}, _TELEGRAM),
         ("telegram.html", {}, b"<p><a href='https://x.com/n/status/2'>x</a><script>s</script>"),
         ("release", {"current": "1.0.0"}, _RELEASE),

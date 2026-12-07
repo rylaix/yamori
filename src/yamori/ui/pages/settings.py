@@ -67,6 +67,8 @@ class SettingsPage(QWidget):
     settings_submitted = Signal(object)
     reveal_data_requested = Signal()
     check_updates_requested = Signal()
+    export_library_requested = Signal()
+    import_library_requested = Signal(bool)  # True: replace the library instead of adding
 
     def __init__(self, settings: Settings, context: BootContext) -> None:
         super().__init__()
@@ -195,6 +197,38 @@ class SettingsPage(QWidget):
             ],
         )
         root.addWidget(updates)
+
+        # -- moving the library
+        export = button("Export…", "queue", None)
+        export.clicked.connect(self.export_library_requested)
+        import_ = button("Import…", "import", None)
+        import_.clicked.connect(lambda: self.import_library_requested.emit(False))
+        replace = button("Replace…", "refresh", "danger")
+        replace.clicked.connect(lambda: self.import_library_requested.emit(True))
+        library = _group(
+            "Library",
+            [
+                SettingRow(
+                    "Export library",
+                    "Save every post with its media, favorites, folders and followed boards "
+                    "into one .yamori file. Settings are not included.",
+                    export,
+                ),
+                SettingRow(
+                    "Import library",
+                    "Add the posts of a .yamori file, or of another Yamori's data folder (pick "
+                    "its library.sqlite3). Posts you already have stay as they are.",
+                    import_,
+                ),
+                SettingRow(
+                    "Replace library",
+                    "Swap this library for another one. The current library is moved to a "
+                    "folder next to it first, not deleted.",
+                    replace,
+                ),
+            ],
+        )
+        root.addWidget(library)
 
         # -- environment (read-only)
         self._location = PlainLabel(str(context.paths.root), "mono")

@@ -91,6 +91,7 @@ class LibraryPage(QWidget):
     copy_requested = Signal(str)
     copy_media_requested = Signal(object)  # list[ViewerItem]
     reveal_requested = Signal(str)
+    profile_download_requested = Signal(object)  # Author
     import_requested = Signal()
     paste_requested = Signal()
     # work on one or many posts (lists of post ids)
@@ -727,6 +728,7 @@ class LibraryPage(QWidget):
         detail.link_requested.connect(self.link_requested)
         detail.media_requested.connect(self.media_requested)
         detail.copy_requested.connect(self.copy_media_requested)
+        detail.profile_download_requested.connect(self.profile_download_requested)
         detail.reveal_requested.connect(lambda: self.reveal_requested.emit(archived.id))
         detail.setMaximumWidth(820)
         holder = QWidget()
