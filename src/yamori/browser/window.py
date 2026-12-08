@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
-"""The Pinterest window. Runs only in the browser process, never in the main app."""
+"""The site windows (Pinterest, X). Run only in the browser process, never in the main app."""
 
 from __future__ import annotations
 
@@ -10,7 +10,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Final
+from typing import ClassVar, Final
 
 from PySide6.QtCore import (
     QEasingCurve,
@@ -73,7 +73,7 @@ from yamori.ui import icons
 from yamori.ui.theme import TOKENS
 from yamori.ui.widgets import PlainLabel
 
-_WORLD: Final = QWebEngineScript.ScriptWorldId.ApplicationWorld
+WORLD: Final = QWebEngineScript.ScriptWorldId.ApplicationWorld
 """Yamori's scripts run in their own JavaScript world: the page's scripts cannot see them."""
 _COLLECT_EVERY_MS: Final = 700
 _COLLECT_PATIENCE: Final = 5
@@ -288,6 +288,8 @@ _WATCH_MS: Final = 60
 _EDGE_ZONE: Final = 12
 """How close to the left edge the pointer brings back the hidden sidebar."""
 _IDEAS: Final = "https://www.pinterest.com/ideas/"
+Rules = Callable[[str], Purpose | None]
+"""Why a window may load a URL (see `policy`), or None to block it."""
 _INTRO: Final = (
     "This is Pinterest's own site, loaded straight from Pinterest. When you sign in, your "
     "password and session stay between this window and Pinterest: Yamori never reads them, "
@@ -310,13 +312,14 @@ class _Guard(QWebEngineUrlRequestInterceptor):
 
     changed = Signal()
 
-    def __init__(self) -> None:
+    def __init__(self, rules: Rules) -> None:
         super().__init__()
+        self._rules = rules
         self.hosts: dict[str, _HostStats] = {}
 
     def interceptRequest(self, info: QWebEngineUrlRequestInfo) -> None:
         url = info.requestUrl()
-        purpose = classify(url.toString())
+        purpose = self._rules(url.toString())
         host = url.host() or url.scheme()
         stats = self.hosts.setdefault(host, _HostStats(purpose))
         stats.last = time.time()
@@ -340,8 +343,11 @@ class _Page(QWebEnginePage):
     external_link = Signal(str)
     popup_requested = Signal(object)
 
-    def __init__(self, profile: QWebEngineProfile, parent: QWidget | None = None) -> None:
+    def __init__(
+        self, profile: QWebEngineProfile, rules: Rules = classify, parent: QWidget | None = None
+    ) -> None:
         super().__init__(profile, parent)
+        self.rules = rules
         self.permissionRequested.connect(lambda permission: permission.deny())
         self.fullScreenRequested.connect(lambda request: request.reject())
 
@@ -349,7 +355,7 @@ class _Page(QWebEnginePage):
         self, url: QUrl | str, kind: QWebEnginePage.NavigationType, is_main_frame: bool
     ) -> bool:
         target = url.toString() if isinstance(url, QUrl) else url
-        if classify(target) is not None:
+        if self.rules(target) is not None:
             return True
         if is_main_frame and kind == QWebEnginePage.NavigationType.NavigationTypeLinkClicked:
             self.external_link.emit(target)
@@ -357,7 +363,7 @@ class _Page(QWebEnginePage):
 
     def createWindow(self, kind: QWebEnginePage.WebWindowType) -> QWebEnginePage:
         # Sign-in with Google, Apple or Facebook opens a small window of its own.
-        popup = _Page(self.profile())
+        popup = _Page(self.profile(), self.rules)
         popup.external_link.connect(self.external_link)
         self.popup_requested.emit(popup)
         return popup
@@ -372,7 +378,7 @@ class _Popup(QDialog):
         layout = QVBoxLayout(self)
         layout.setContentsMargins(10, 10, 10, 10)
         layout.setSpacing(10)
-        address = AddressPill(editable=False)
+        address = AddressPill(editable=False, rules=page.rules, own=frozenset())
         layout.addWidget(address)
         # The view doesn't own its page. Without an owner here, the page made in createWindow
         # could be deleted as soon as that returns, taking the sign-in window with it.
@@ -388,20 +394,20 @@ class _Popup(QDialog):
 class NetworkLog(QDialog):
     """Every site the window connected to or was stopped from reaching."""
 
-    def __init__(self, guard: _Guard, parent: QWidget) -> None:
+    def __init__(self, guard: _Guard, site: str, intro: str, parent: QWidget) -> None:
         super().__init__(parent)
-        self.setWindowTitle("How the Pinterest window works")
+        self.setWindowTitle(f"How the {site} window works")
         self.resize(640, 520)
         self._guard = guard
         layout = QVBoxLayout(self)
         layout.setContentsMargins(18, 16, 18, 16)
-        intro = PlainLabel(_INTRO, "muted")
-        intro.setWordWrap(True)
-        layout.addWidget(intro)
+        about = PlainLabel(intro, "muted")
+        about.setWordWrap(True)
+        layout.addWidget(about)
         layout.addSpacing(6)
         connections = PlainLabel(
             "Every site this window talked to since it opened. Anything not needed for "
-            "Pinterest or for signing in is blocked before it leaves your computer.",
+            f"{site} or for signing in is blocked before it leaves your computer.",
             "muted",
         )
         connections.setWordWrap(True)
@@ -562,7 +568,7 @@ class _BoardScanner:
         if time.monotonic() - self._started > _SCAN_LIMIT_S:
             self._finish(complete=False, error="The board took too long to load")
             return
-        self._page.runJavaScript(_SCAN_STEP, _WORLD, self._stepped)
+        self._page.runJavaScript(_SCAN_STEP, WORLD, self._stepped)
 
     def _stepped(self, result: object) -> None:
         if self._url is None or not isinstance(result, str):
@@ -610,11 +616,11 @@ class _BoardScanner:
 
 def fetch_page(page: QWebEnginePage, pin_id: str, done: Callable[[bytes], None]) -> None:
     """Fetch a pin's page with the session of `page`; `done` gets b"" if that failed."""
-    page.runJavaScript(_FETCH_PAGE % pin_id, _WORLD)
+    page.runJavaScript(_FETCH_PAGE % pin_id, WORLD)
     deadline = time.monotonic() + _PAGE_WAIT_MS / 1000
 
     def poll() -> None:
-        page.runJavaScript(_TAKE_PAGE, _WORLD, take)
+        page.runJavaScript(_TAKE_PAGE, WORLD, take)
 
     def take(text: object) -> None:
         if not isinstance(text, str):
@@ -629,12 +635,36 @@ def fetch_page(page: QWebEnginePage, pin_id: str, done: Callable[[bytes], None])
     QTimer.singleShot(250, poll)
 
 
-class PinterestWindow(QMainWindow):
+class SiteWindow(QMainWindow):
+    """A sidebar browser for one site, with Yamori's save buttons and privacy controls.
+
+    Subclasses name the site, its address rules and pages, and how saved items reach Yamori.
+    """
+
+    SITE: ClassVar[str]
+    HOME: ClassVar[str]
+    INTRO: ClassVar[str]
+    PROFILE: ClassVar[str]
+    """Name of the browser profile; also keeps the windows' storage apart."""
+    NOUN: ClassVar[str]
+    """What the site's items are called ("pin", "post")."""
+    LINKS: ClassVar[tuple[tuple[str, str, str], ...]]
+    """Shortcuts in the sidebar: icon, label, address."""
+    OWN: ClassVar[frozenset[Purpose]]
+    """The purposes that are the site itself, so the address shows no label for them."""
+    SAVE_ALL_TIP: ClassVar[str]
+    COLLECT_STEP: ClassVar[str]
+    """Reads the item IDs on the page and scrolls on; answers JSON {ids, hidden, end}."""
+
+    @staticmethod
+    def rules(url: str) -> Purpose | None:
+        raise NotImplementedError
+
     def __init__(self, storage: Path, send: Callable[[bridge.Message], None]) -> None:
         super().__init__()
         self._send = send
         self._closing_for_wipe = False
-        self.setWindowTitle("Pinterest · Yamori")
+        self.setWindowTitle(f"{self.SITE} · Yamori")
         # The window draws its own rounded frame, so the system's title bar and square
         # corners go; what lies outside the rounded corners is see-through.
         self.setWindowFlag(Qt.WindowType.FramelessWindowHint)
@@ -642,9 +672,9 @@ class PinterestWindow(QMainWindow):
         self.setWindowIcon(icons.icon("logo", TOKENS.accent))
         self.resize(1180, 860)
 
-        self._guard = _Guard()
-        self._profile = _profile(storage, self._guard, self)
-        self._page = _Page(self._profile, self)
+        self._guard = _Guard(self.rules)
+        self._profile = _profile(storage, self._guard, self, self.PROFILE)
+        self._page = _Page(self._profile, self.rules, self)
         self._page.external_link.connect(lambda url: self._send(bridge.OpenLink(url)))
         self._page.popup_requested.connect(self._show_popup)
         self._view = QWebEngineView()
@@ -661,17 +691,35 @@ class PinterestWindow(QMainWindow):
         self.setCentralWidget(self._build())
         self._setup_compact(storage)
         self._view.setFocus()
-        self._fetcher = _PageFetcher(self._profile, send, self._fetch_progress)
-        self._scanner = _BoardScanner(self._profile, send, self._fetch_progress_text)
-        self._page.scripts().insert(_skin())
-        self._page.scripts().insert(_save_buttons())
+        for script in self._scripts():
+            self._page.scripts().insert(script)
         self._saved_timer = QTimer(self)
         self._saved_timer.setInterval(_SAVED_POLL_MS)
         self._saved_timer.timeout.connect(self._take_saved)
         self._saved_timer.start()
         self._page.urlChanged.connect(self._on_url)
         self._guard.changed.connect(self._update_counts)
-        self._page.load(QUrl(HOME))
+        self._page.load(QUrl(self.HOME))
+
+    def _scripts(self) -> list[QWebEngineScript]:
+        """Scripts added to every page; the save buttons among them fill `__yamoriQueue`."""
+        return []
+
+    def _add_actions(self, column: QVBoxLayout) -> None:
+        """Room for the site's own buttons below Save all here."""
+
+    def _page_changed(self, url: str) -> None:
+        """Called whenever the page's address changes."""
+
+    def _can_collect(self, url: str) -> bool:
+        return self.rules(url) is Purpose.X or self.rules(url) is Purpose.PINTEREST
+
+    def _deliver(self, ids: tuple[str, ...], hidden: int) -> None:
+        """Hand saved or collected item IDs to Yamori."""
+        raise NotImplementedError
+
+    def _nothing_found(self) -> str:
+        return f"No {self.NOUN}s found here."
 
     # -- layout ------------------------------------------------------------------------------
 
@@ -699,7 +747,7 @@ class PinterestWindow(QMainWindow):
         top.setSpacing(2)
         mark = QLabel()
         mark.setPixmap(icons.brand(22))
-        mark.setToolTip("Yamori's Pinterest window")
+        mark.setToolTip(f"Yamori's {self.SITE} window")
         top.addWidget(mark)
         self._side_toggle = ChromeButton("sidebar", tooltip="Hide the sidebar (Ctrl+B)")
         self._side_toggle.clicked.connect(self._toggle_compact)
@@ -729,34 +777,23 @@ class PinterestWindow(QMainWindow):
         nav.addStretch(1)
         column.addLayout(nav)
 
-        self._address = AddressPill(editable=True)
+        self._address = AddressPill(editable=True, rules=self.rules, own=self.OWN)
         self._address.navigate.connect(self._go)
         column.addWidget(self._address)
         column.addSpacing(10)
 
-        for icon_name, label, url in (("pin", "Home", HOME), ("search", "Ideas", _IDEAS)):
+        for icon_name, label, url in self.LINKS:
             link = ChromeButton(icon_name, label, wide=True)
             link.clicked.connect(lambda _=False, target=url: self._page.load(QUrl(target)))
             column.addWidget(link)
         column.addSpacing(10)
 
         self._save_all = ChromeButton(
-            "library",
-            "Save all here",
-            "Scroll through this feed or board\nand save its pins",
-            kind="primary",
-            wide=True,
+            "library", "Save all here", self.SAVE_ALL_TIP, kind="primary", wide=True
         )
         self._save_all.clicked.connect(self._toggle_collect)
         column.addWidget(self._save_all)
-        self._follow = ChromeButton(
-            "folder_plus",
-            "Follow board",
-            "Keep this board in sync\nin a folder of its own",
-            wide=True,
-        )
-        self._follow.clicked.connect(self._follow_board)
-        column.addWidget(self._follow)
+        self._add_actions(column)
         column.addStretch(1)
 
         # How the window keeps a sign-in private, and every site it reached, in one place.
@@ -922,16 +959,16 @@ class PinterestWindow(QMainWindow):
     # -- navigation --------------------------------------------------------------------------
 
     def _go(self, url: str) -> None:
-        if classify(url) is None:
-            self._say("This window only opens Pinterest.")
+        if self.rules(url) is None:
+            self._say(f"This window only opens {self.SITE}.")
             return
         self._page.load(QUrl(url))
 
     def _on_url(self, url: QUrl) -> None:
         self._address.show_url(url)
         text = url.toString()
-        self._save_all.setEnabled(is_pinterest_page(text) and pin_on_page(text) is None)
-        self._follow.setEnabled(board_url(text) is not None)
+        self._save_all.setEnabled(self._can_collect(text))
+        self._page_changed(text)
         if self._collect_timer.isActive():
             self._stop_collect("Stopped: the page changed.")
 
@@ -948,25 +985,21 @@ class PinterestWindow(QMainWindow):
             f"{blocked} request{'s' * (blocked != 1)} blocked" if blocked else "Nothing blocked"
         )
         self._counts.setToolTip(
-            f"{allowed} requests went to Pinterest or a sign-in page, {blocked} were blocked."
+            f"{allowed} requests went to {self.SITE} or a sign-in page, {blocked} were blocked."
             "\nOpen to see how this window works and every site it reached."
         )
 
     def _show_log(self) -> None:
         if self._log is None:
-            self._log = NetworkLog(self._guard, self)
+            self._log = NetworkLog(self._guard, self.SITE, self.INTRO, self)
         self._log.show()
         self._log.raise_()
 
     # -- saving ------------------------------------------------------------------------------
 
-    def fetch_for_yamori(self, ids: tuple[str, ...]) -> None:
-        """Yamori asks for these pins' pages; they are fetched one by one in the background."""
-        self._fetcher.add(ids)
-
     def _take_saved(self) -> None:
-        if is_pinterest_page(self._page.url().toString()):
-            self._page.runJavaScript(_TAKE_SAVED, _WORLD, self._saved)
+        if self.rules(self._page.url().toString()) in {Purpose.PINTEREST, Purpose.X}:
+            self._page.runJavaScript(_TAKE_SAVED, WORLD, self._saved)
 
     def _saved(self, result: object) -> None:
         if not isinstance(result, str):
@@ -977,20 +1010,142 @@ class PinterestWindow(QMainWindow):
             return
         buttons = state.get("buttons")
         if isinstance(buttons, int) and buttons >= 0 and not self._collect_timer.isActive():
-            self._save_all.setToolTip(
-                "Scroll through this feed or board\nand save its pins"
-                + (
-                    f"\n\nSave buttons on {buttons} pin{'s' * (buttons != 1)} here"
-                    if buttons
-                    else ""
-                )
-            )
+            here = f"\n\nSave buttons on {buttons} {self.NOUN}{'s' * (buttons != 1)} here"
+            self._save_all.setToolTip(self.SAVE_ALL_TIP + (here if buttons else ""))
         ids = tuple(dict.fromkeys(i for i in state.get("ids", []) if isinstance(i, str)))[
             : bridge.MAX_PINS
         ]
         if ids:
-            self._send(bridge.PinsFound(ids, 0))
-            self._say(f"Queued in Yamori: {len(ids)} pin{'s' * (len(ids) != 1)}.")
+            self._deliver(ids, 0)
+            self._say(f"Queued in Yamori: {len(ids)} {self.NOUN}{'s' * (len(ids) != 1)}.")
+
+    def _toggle_collect(self) -> None:
+        if self._collect_timer.isActive():
+            self._stop_collect("Stopped.")
+            return
+        self._collected.clear()
+        self._hidden = 0
+        self._still = 0
+        self._save_all.setText("Stop")
+        self._save_all.set_busy(True)
+        self._say(f"Scrolling through the page and collecting {self.NOUN}s…")
+        self._collect_timer.start()
+
+    def _collect(self) -> None:
+        if not self._can_collect(self._page.url().toString()):
+            self._stop_collect(f"Stopped: this is not a {self.SITE} page.")
+            return
+        self._page.runJavaScript(self.COLLECT_STEP, WORLD, self._collected_step)
+
+    def _collected_step(self, result: object) -> None:
+        if not self._collect_timer.isActive() or not isinstance(result, str):
+            return
+        try:
+            step = json.loads(result)
+        except ValueError:
+            return
+        before = len(self._collected)
+        for pin_id in step.get("ids", [])[: bridge.MAX_PINS]:
+            if isinstance(pin_id, str):
+                self._collected.setdefault(pin_id, None)
+        hidden = step.get("hidden")
+        if isinstance(hidden, int):
+            self._hidden = max(self._hidden, hidden)
+        grew = len(self._collected) > before
+        self._still = 0 if grew else self._still + 1
+        self._say(f"Collecting {self.NOUN}s… {len(self._collected)} found so far.")
+        full = len(self._collected) >= bridge.MAX_PINS
+        if full or (step.get("end") and self._still >= _COLLECT_PATIENCE):
+            self._stop_collect(None)
+
+    def _stop_collect(self, reason: str | None) -> None:
+        self._collect_timer.stop()
+        self._save_all.setText("Save all here")
+        self._save_all.set_busy(False)
+        ids = tuple(self._collected)[: bridge.MAX_PINS]
+        if ids or self._hidden:
+            self._deliver(ids, self._hidden)
+        found = f"{len(ids)} {self.NOUN}{'s' * (len(ids) != 1)} sent to Yamori."
+        if not ids:
+            found = self._nothing_found() if not self._hidden else self._only_signed_in()
+        self._say(f"{reason} {found}" if reason else found)
+        self._collected.clear()
+
+    # -- sign out ----------------------------------------------------------------------------
+
+    def _wipe(self) -> None:
+        answer = QMessageBox.question(
+            self,
+            "Sign out and wipe",
+            "This deletes the cookies, cache and site data of this window, which signs you out "
+            f"of {self.SITE} here. Your Yamori library is not touched. The window closes "
+            "afterwards.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._profile.cookieStore().deleteAllCookies()
+        self._profile.clearHttpCache()
+        self._profile.clearAllVisitedLinks()
+        self._send(bridge.SignedOut())
+        self._closing_for_wipe = True
+        self.close()
+
+    def _only_signed_in(self) -> str:
+        return (
+            f"{self.SITE} only shows these {self.NOUN}s to signed-in visitors. "
+            "Sign in to save them."
+        )
+
+    def closeEvent(self, event: QCloseEvent) -> None:
+        self._collect_timer.stop()
+        super().closeEvent(event)
+
+
+class PinterestWindow(SiteWindow):
+    SITE = "Pinterest"
+    HOME = HOME
+    INTRO = _INTRO
+    PROFILE = "pinterest"
+    NOUN = "pin"
+    OWN = frozenset({Purpose.PINTEREST})
+    LINKS = (("pin", "Home", HOME), ("search", "Ideas", _IDEAS))
+    SAVE_ALL_TIP = "Scroll through this feed or board\nand save its pins"
+    COLLECT_STEP = _COLLECT_STEP
+
+    @staticmethod
+    def rules(url: str) -> Purpose | None:
+        return classify(url)
+
+    def __init__(self, storage: Path, send: Callable[[bridge.Message], None]) -> None:
+        super().__init__(storage, send)
+        self._fetcher = _PageFetcher(self._profile, send, self._fetch_progress)
+        self._scanner = _BoardScanner(self._profile, send, self._fetch_progress_text)
+
+    def _scripts(self) -> list[QWebEngineScript]:
+        return [_skin(), _save_buttons()]
+
+    def _add_actions(self, column: QVBoxLayout) -> None:
+        self._follow = ChromeButton(
+            "folder_plus",
+            "Follow board",
+            "Keep this board in sync\nin a folder of its own",
+            wide=True,
+        )
+        self._follow.clicked.connect(self._follow_board)
+        column.addWidget(self._follow)
+
+    def _can_collect(self, url: str) -> bool:
+        return is_pinterest_page(url) and pin_on_page(url) is None
+
+    def _page_changed(self, url: str) -> None:
+        self._follow.setEnabled(board_url(url) is not None)
+
+    def _deliver(self, ids: tuple[str, ...], hidden: int) -> None:
+        self._send(bridge.PinsFound(ids, hidden))
+
+    def fetch_for_yamori(self, ids: tuple[str, ...]) -> None:
+        """Yamori asks for these pins' pages; they are fetched one by one in the background."""
+        self._fetcher.add(ids)
 
     def scan_for_yamori(self, url: str) -> None:
         """Yamori asks for the pins of a followed board."""
@@ -1015,90 +1170,16 @@ class PinterestWindow(QMainWindow):
                 "and checks it for new pins every few hours."
             )
 
-        self._page.runJavaScript(_BOARD_TITLE, _WORLD, named)
+        self._page.runJavaScript(_BOARD_TITLE, WORLD, named)
 
     def _fetch_progress(self, done: int, total: int) -> None:
         text = f"Downloading pin details for Yamori: {done} of {total}" if total else ""
         self._status.progress(text)
 
-    def _toggle_collect(self) -> None:
-        if self._collect_timer.isActive():
-            self._stop_collect("Stopped.")
-            return
-        self._collected.clear()
-        self._hidden = 0
-        self._still = 0
-        self._save_all.setText("Stop")
-        self._save_all.set_busy(True)
-        self._say("Scrolling through the page and collecting pins…")
-        self._collect_timer.start()
 
-    def _collect(self) -> None:
-        if not is_pinterest_page(self._page.url().toString()):
-            self._stop_collect("Stopped: this is not a Pinterest page.")
-            return
-        self._page.runJavaScript(_COLLECT_STEP, _WORLD, self._collected_step)
-
-    def _collected_step(self, result: object) -> None:
-        if not self._collect_timer.isActive() or not isinstance(result, str):
-            return
-        try:
-            step = json.loads(result)
-        except ValueError:
-            return
-        before = len(self._collected)
-        for pin_id in step.get("ids", [])[: bridge.MAX_PINS]:
-            if isinstance(pin_id, str):
-                self._collected.setdefault(pin_id, None)
-        hidden = step.get("hidden")
-        if isinstance(hidden, int):
-            self._hidden = max(self._hidden, hidden)
-        grew = len(self._collected) > before
-        self._still = 0 if grew else self._still + 1
-        self._say(f"Collecting pins… {len(self._collected)} found so far.")
-        full = len(self._collected) >= bridge.MAX_PINS
-        if full or (step.get("end") and self._still >= _COLLECT_PATIENCE):
-            self._stop_collect(None)
-
-    def _stop_collect(self, reason: str | None) -> None:
-        self._collect_timer.stop()
-        self._save_all.setText("Save all here")
-        self._save_all.set_busy(False)
-        ids = tuple(self._collected)[: bridge.MAX_PINS]
-        if ids or self._hidden:
-            self._send(bridge.PinsFound(ids, self._hidden))
-        found = f"{len(ids)} pin{'s' * (len(ids) != 1)} sent to Yamori."
-        if self._hidden and not ids:
-            found = "Pinterest only shows these pins to signed-in visitors. Sign in to save them."
-        self._say(f"{reason} {found}" if reason else found)
-        self._collected.clear()
-
-    # -- sign out ----------------------------------------------------------------------------
-
-    def _wipe(self) -> None:
-        answer = QMessageBox.question(
-            self,
-            "Sign out and wipe",
-            "This deletes the cookies, cache and site data of this window, which signs you out "
-            "of Pinterest here. Your Yamori library is not touched. The window closes afterwards.",
-        )
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self._profile.cookieStore().deleteAllCookies()
-        self._profile.clearHttpCache()
-        self._profile.clearAllVisitedLinks()
-        self._send(bridge.SignedOut())
-        self._closing_for_wipe = True
-        self.close()
-
-    def closeEvent(self, event: QCloseEvent) -> None:
-        self._collect_timer.stop()
-        super().closeEvent(event)
-
-
-def _profile(storage: Path, guard: _Guard, parent: QWidget) -> QWebEngineProfile:
+def _profile(storage: Path, guard: _Guard, parent: QWidget, label: str) -> QWebEngineProfile:
     storage.mkdir(mode=0o700, parents=True, exist_ok=True)
-    profile = QWebEngineProfile("pinterest", parent)
+    profile = QWebEngineProfile(label, parent)
     profile.setPersistentStoragePath(str(storage / "profile"))
     profile.setCachePath(str(storage / "cache"))
     profile.setHttpCacheMaximumSize(256 << 20)
@@ -1131,12 +1212,12 @@ def _profile(storage: Path, guard: _Guard, parent: QWidget) -> QWebEngineProfile
     return profile
 
 
-def _button_style() -> str:
+def button_style(place: str = "left:12px;top:50%;transform:translateY(-50%);") -> str:
+    """Looks of the Save to Yamori button; `place` positions it on the card (CSS)."""
     t = TOKENS
     return (
-        ":host{all:initial;position:absolute;left:12px;top:50%;transform:translateY(-50%);"
-        "z-index:2147483000;"
-        "opacity:0;transition:opacity .16s ease;pointer-events:auto}"
+        ":host{all:initial;position:absolute;z-index:2147483000;"
+        f"opacity:0;transition:opacity .16s ease;pointer-events:auto;{place}}}"
         f"button{{font:600 13px/1 {skin.FONT_STACK};letter-spacing:.01em;border:0;"
         "border-radius:999px;padding:9px 14px;cursor:pointer;"
         f"color:{t.accent_ink};background:linear-gradient(135deg,{t.accent_from},"
@@ -1154,7 +1235,7 @@ def _skin() -> QWebEngineScript:
     script.setName("yamori-skin")
     script.setSourceCode(skin.injection_script())
     script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentCreation)
-    script.setWorldId(_WORLD)
+    script.setWorldId(WORLD)
     script.setRunsOnSubFrames(False)
     return script
 
@@ -1162,9 +1243,9 @@ def _skin() -> QWebEngineScript:
 def _save_buttons() -> QWebEngineScript:
     script = QWebEngineScript()
     script.setName("yamori-save-buttons")
-    script.setSourceCode(_SAVE_BUTTONS_TEMPLATE.replace("__STYLE__", json.dumps(_button_style())))
+    script.setSourceCode(_SAVE_BUTTONS_TEMPLATE.replace("__STYLE__", json.dumps(button_style())))
     script.setInjectionPoint(QWebEngineScript.InjectionPoint.DocumentReady)
-    script.setWorldId(_WORLD)
+    script.setWorldId(WORLD)
     script.setRunsOnSubFrames(False)
     return script
 

@@ -15,8 +15,11 @@ from PySide6.QtCore import (
     QItemSelectionModel,
     QObject,
     QPoint,
+    QPointF,
+    QRect,
     Qt,
     QTimer,
+    QVariantAnimation,
     Signal,
 )
 from PySide6.QtGui import (
@@ -34,6 +37,7 @@ from PySide6.QtWidgets import (
     QFrame,
     QHBoxLayout,
     QInputDialog,
+    QLabel,
     QLineEdit,
     QListView,
     QMenu,
@@ -69,6 +73,31 @@ from yamori.ui.tiles import GAP, PostTileDelegate, tile_size
 from yamori.ui.widgets import EmptyState, PlainLabel, SegmentedControl, button, expanding
 
 _MODES: Final = ("narrow", "medium", "wide")
+_FOLDERS_WIDTH: Final = 210
+
+
+class _FolderSlot(QWidget):
+    """Holds the folders panel so it can slide in from the left, clipped by this slot."""
+
+    def __init__(self, panel: QWidget) -> None:
+        super().__init__()
+        self._panel = panel
+        panel.setParent(self)
+        self.open_width = _FOLDERS_WIDTH
+        self._shift = 0
+        self.setMinimumWidth(panel.minimumWidth())
+
+    def set_shift(self, shift: int) -> None:
+        """Move the panel `shift` pixels to the left (only moves it, no relayout)."""
+        if shift != self._shift:
+            self._shift = shift
+            self._panel.move(-shift, 0)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if self.isVisible() and self.width() >= self._panel.minimumWidth():
+            self.open_width = self.width()
+        self._panel.setGeometry(-self._shift, 0, self.width(), self.height())
 
 
 def _copy_label(media: Sequence[ViewerItem]) -> str:
@@ -230,15 +259,23 @@ class LibraryPage(QWidget):
         self._collections.rename_requested.connect(self._prompt_rename_folder)
         self._collections.delete_requested.connect(self.delete_folder_requested)
         self._collections.posts_dropped.connect(self._on_posts_dropped)
-        splitter.addWidget(self._collections)
+        self._folder_slot = _FolderSlot(self._collections)
+        splitter.addWidget(self._folder_slot)
+        self._folders_shown = True
+        self._folder_motion = QVariantAnimation(self)
+        self._folder_motion.setEasingCurve(QEasingCurve.Type.OutCubic)
+        self._folder_motion.valueChanged.connect(self._slide_folders)
+        self._folder_motion.finished.connect(self._folders_settled)
+        self._folder_ghost: QLabel | None = None  # picture of the panel while it slides away
 
         self._list = QListView()
         self._list.setObjectName("PostList")
         self._list.setModel(self._proxy)
         self._row_motion = motion.RowMotion(self._list)
-        self._list.setItemDelegate(
-            PostTileDelegate(self._store, self._images, self._row_motion, self._list)
+        self._tile_delegate = PostTileDelegate(
+            self._store, self._images, self._row_motion, self._list
         )
+        self._list.setItemDelegate(self._tile_delegate)
         self._list.setViewMode(QListView.ViewMode.IconMode)
         self._list.setFlow(QListView.Flow.LeftToRight)
         self._list.setWrapping(True)
@@ -540,7 +577,13 @@ class LibraryPage(QWidget):
         show_folders = (
             self._collections_override if self._collections_override is not None else mode == "wide"
         )
-        self._collections.setVisible(show_folders)
+        if show_folders != self._folders_shown or (
+            self._folder_motion.state() != QVariantAnimation.State.Running
+            and self._folder_slot.isVisible() != show_folders
+        ):
+            self._folder_motion.stop()
+            self._folders_shown = show_folders
+            self._folders_settled()
         narrow = mode == "narrow"
         self._back.setVisible(narrow)
         self._detail.setVisible(not narrow or self._detail_open)
@@ -565,17 +608,17 @@ class LibraryPage(QWidget):
                 target.addWidget(self._filters)
         self._grid_timer.start()
 
-    def _fit_grid(self) -> None:
+    def _fit_grid(self, *, animate: bool = True) -> None:
         """Reflow the grid: as many columns as fit, tiles stretched to fill the row exactly."""
         if self._fitting:
             return
         self._fitting = True
         try:
-            self._reflow()
+            self._reflow(animate=animate)
         finally:
             self._fitting = False
 
-    def _reflow(self) -> None:
+    def _reflow(self, *, animate: bool = True) -> None:
         available = self._list.viewport().width() - 10
         if available <= 0:
             return
@@ -585,7 +628,7 @@ class LibraryPage(QWidget):
         grid = tile_size(tile_width)
         if grid != self._list.gridSize():
             previous, self._columns = self._columns, columns
-            if columns != previous and previous:
+            if animate and columns != previous and previous:
                 motion.transition(self._list, lambda: self._list.setGridSize(grid))
             else:
                 self._list.setGridSize(grid)
@@ -611,14 +654,96 @@ class LibraryPage(QWidget):
                         widget.setText("")
 
     def _toggle_collections(self) -> None:
-        showing = not self._collections.isVisible()
+        showing = not self._folders_shown
         self._collections_override = showing
-        motion.transition(
-            self._browser_root,
-            lambda: self._collections.setVisible(showing),
-            QPoint(-24 if showing else 24, 0),
-        )
+        self._folders_shown = showing
+        self._folder_motion.stop()
+        self._drop_ghost()
+        if not motion.enabled() or not self._browser_root.isVisible():
+            self._folders_settled()
+            return
+        # The grid takes its new layout at once; the tiles are drawn where they were and
+        # glide home while the panel slides, so nothing is resized frame by frame.
+        before = self._tile_places()
+        slot, sizes = self._folder_slot, self._splitter.sizes()
+        if showing:
+            width = slot.open_width
+            slot.set_shift(width)
+            slot.setVisible(True)
+            self._splitter.refresh()  # take the change in now, not on the next layout pass
+            self._splitter.setSizes([width, max(sizes[1] - width, 0), sizes[2]])
+        else:
+            ghost = QLabel(self)  # not in the splitter: it would take the label as a pane
+            ghost.setPixmap(slot.grab())
+            ghost.setGeometry(QRect(slot.mapTo(self, QPoint(0, 0)), slot.size()))
+            ghost.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+            ghost.show()
+            ghost.raise_()
+            self._folder_ghost = ghost
+            slot.setVisible(False)
+            self._splitter.refresh()
+            self._splitter.setSizes([0, sizes[0] + sizes[1], sizes[2]])
+        self._fit_grid(animate=False)
+        self._list.doItemsLayout()
+        duration = motion.ms(motion.SLOW - 100)
+        self._glide_tiles(before, self._tile_places(), duration)
+        self._folder_motion.setDuration(duration)
+        self._folder_motion.setStartValue(0.0)
+        self._folder_motion.setEndValue(1.0)
+        self._folder_motion.start()
+
+    def _slide_folders(self, value: object) -> None:
+        progress = float(value)  # type: ignore[arg-type]
+        if self._folder_ghost is not None:
+            ghost = self._folder_ghost
+            left = self._splitter.mapTo(self, QPoint(0, 0)).x()
+            ghost.move(left - round(ghost.width() * progress), ghost.y())
+        else:
+            slot = self._folder_slot
+            slot.set_shift(round(slot.width() * (1.0 - progress)))
+
+    def _folders_settled(self) -> None:
+        self._drop_ghost()
+        slot = self._folder_slot
+        slot.set_shift(0)
+        if slot.isVisible() != self._folders_shown:
+            slot.setVisible(self._folders_shown)
         self._grid_timer.start()
+
+    def _drop_ghost(self) -> None:
+        if self._folder_ghost is not None:
+            self._folder_ghost.deleteLater()
+            self._folder_ghost = None
+
+    def _tile_places(self) -> dict[str, QRect]:
+        """Where each visible tile is, in the browser's coordinates."""
+        view = self._list
+        area = view.viewport().rect()
+        origin = view.viewport().mapTo(self._browser_root, QPoint(0, 0))
+        places: dict[str, QRect] = {}
+        model = view.model()
+        for row in range(model.rowCount()):
+            index = model.index(row, 0)
+            rect = view.visualRect(index)
+            if rect.top() > area.bottom():
+                break  # the grid runs top to bottom: the rest is further down
+            if rect.isValid() and rect.intersects(area):
+                entry = index.data(ENTRY_ROLE)
+                if entry is not None:
+                    places[entry.archived.post.key] = rect.translated(origin)
+        return places
+
+    def _glide_tiles(self, before: dict[str, QRect], after: dict[str, QRect], ms: int) -> None:
+        moves: dict[str, tuple[float, float, float]] = {}
+        fresh: list[str] = []
+        for key, new in after.items():
+            old = before.get(key)
+            if old is None:
+                fresh.append(key)
+            elif old != new:
+                delta = QPointF(old.center() - new.center())
+                moves[key] = (delta.x(), delta.y(), old.width() / max(new.width(), 1))
+        self._tile_delegate.glide(moves, fresh, ms)
 
     def _open_detail(self) -> None:
         if self._layout_mode != "narrow" or self._detail_open:

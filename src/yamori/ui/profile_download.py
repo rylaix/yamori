@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import threading
-from datetime import date
 from enum import Enum, auto
 from functools import partial
 from typing import Final
@@ -14,7 +13,6 @@ from PySide6.QtCore import QDate, QObject, Qt, Signal
 from PySide6.QtGui import QCloseEvent, QIcon
 from PySide6.QtWidgets import (
     QCheckBox,
-    QDateEdit,
     QDialog,
     QGridLayout,
     QHBoxLayout,
@@ -32,7 +30,7 @@ from yamori.services.profile_scan import ProfileFilter, ScanProgress, ScanResult
 from yamori.storage.repository import LinkState, Repository
 from yamori.ui import icons
 from yamori.ui.theme import TOKENS
-from yamori.ui.widgets import PlainLabel, button, expanding
+from yamori.ui.widgets import PlainLabel, button, date_field, expanding, picked_day
 from yamori.ui.workers import BackgroundRunner
 
 _MAX_LIMIT: Final = 100_000
@@ -120,9 +118,9 @@ class ProfileDownloadDialog(QDialog):
 
         today = QDate.currentDate()
         self._since_on = QCheckBox("From")
-        self._since = _date_edit(today.addYears(-1))
+        self._since = date_field(today.addYears(-1))
         self._until_on = QCheckBox("to")
-        self._until = _date_edit(today)
+        self._until = date_field(today)
         self._since_on.toggled.connect(self._since.setEnabled)
         self._until_on.toggled.connect(self._until.setEnabled)
         grid.addWidget(PlainLabel("Posted", "muted"), 2, 0)
@@ -200,8 +198,8 @@ class ProfileDownloadDialog(QDialog):
             text_only=self._text.isChecked(),
             reposts=self._reposts.isChecked(),
             replies=self._replies.isChecked(),
-            since=_day(self._since) if self._since_on.isChecked() else None,
-            until=_day(self._until) if self._until_on.isChecked() else None,
+            since=picked_day(self._since) if self._since_on.isChecked() else None,
+            until=picked_day(self._until) if self._until_on.isChecked() else None,
             limit=self._limit.value() or None,
         )
 
@@ -350,19 +348,3 @@ def _row(*widgets: QWidget) -> QHBoxLayout:
         row.addWidget(widget)
     row.addStretch(1)
     return row
-
-
-def _date_edit(initial: QDate) -> QDateEdit:
-    edit = QDateEdit(initial)
-    edit.setDisplayFormat(_DATE_FORMAT)
-    edit.setCalendarPopup(True)
-    edit.setMaximumDate(QDate.currentDate().addDays(1))
-    edit.setEnabled(False)
-    edit.setMinimumWidth(130)
-    edit.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    return edit
-
-
-def _day(edit: QDateEdit) -> date:
-    value = edit.date()
-    return date(value.year(), value.month(), value.day()) if value.isValid() else date.today()

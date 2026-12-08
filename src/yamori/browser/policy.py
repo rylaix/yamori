@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Copyright (C) 2026 Rylaix
-"""Which sites the Pinterest window may connect to, and why.
+"""Which sites the Pinterest and X windows may connect to, and why.
 
-Everything not listed here is blocked, including Pinterest's own tracking hosts. The window
+Everything not listed here is blocked, including the sites' own tracking hosts. Each window
 shows every connection and every blocked request, grouped by these purposes.
 """
 
@@ -22,6 +22,9 @@ class Purpose(StrEnum):
     GOOGLE = "Google sign-in"
     APPLE = "Apple sign-in"
     FACEBOOK = "Facebook sign-in"
+    X = "X"
+    X_MEDIA = "X pictures, videos and page files"
+    X_CHECK = "X sign-in check"
 
 
 _PINTEREST_TRACKERS: Final = frozenset(
@@ -39,6 +42,8 @@ _SIGN_IN: Final[dict[str, Purpose]] = {
     "appleid.apple.com": Purpose.APPLE,
     "appleid.cdn-apple.com": Purpose.APPLE,
     "idmsa.apple.com": Purpose.APPLE,
+    "www.apple.com": Purpose.APPLE,
+    "is1-ssl.mzstatic.com": Purpose.APPLE,
     "www.facebook.com": Purpose.FACEBOOK,
     "m.facebook.com": Purpose.FACEBOOK,
     "connect.facebook.net": Purpose.FACEBOOK,
@@ -119,3 +124,53 @@ def pin_on_page(url: str) -> str | None:
         return None
     match = _PIN_PATH.match(urlsplit(url).path)
     return match[1] if match and match[1].lstrip("0") else None
+
+
+# -- X -----------------------------------------------------------------------------------------
+
+X_HOME: Final = "https://x.com/home"
+_X_SITE: Final = re.compile(r"^(?:[a-z0-9-]{1,30}\.)?(?:x|twitter)\.com$")
+_X_MEDIA: Final = re.compile(r"^[a-z0-9-]{1,30}\.twimg\.com$")
+_X_TRACKERS: Final = frozenset(
+    {
+        "analytics.x.com", "analytics.twitter.com", "ads-api.x.com", "ads-api.twitter.com",
+        "ads.x.com", "ads.twitter.com", "syndication.x.com", "syndication.twitter.com",
+    }
+)  # fmt: skip
+# X logs what you look at and how long through "jot" requests on its own host.
+_X_TRACKING_PATHS: Final = ("/i/api/1.1/jot/", "/1.1/jot/", "/i/jot")
+# X shows a puzzle from Arkose Labs when a sign-in looks unusual.
+_X_CHECK: Final = re.compile(r"^(?:[a-z0-9-]{1,40}\.)?arkoselabs\.com$")
+_X_SIGN_IN: Final = frozenset({Purpose.GOOGLE, Purpose.APPLE})
+
+
+def classify_x(url: str) -> Purpose | None:
+    """Why the X window may load `url`, or None if it must be blocked."""
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return None
+    if parts.scheme not in _SCHEMES or parts.username or parts.password:
+        return None
+    if port not in {None, 443}:
+        return None
+    host = (parts.hostname or "").lower()
+    if host in _X_TRACKERS:
+        return None
+    if _X_SITE.fullmatch(host):
+        return None if parts.path.startswith(_X_TRACKING_PATHS) else Purpose.X
+    if _X_MEDIA.fullmatch(host):
+        return Purpose.X_MEDIA
+    if _X_CHECK.fullmatch(host):
+        return Purpose.X_CHECK
+    if host in _SIGN_IN and _SIGN_IN[host] in _X_SIGN_IN:
+        return _SIGN_IN[host]
+    prefix = _CAPTCHA.get(host)
+    if prefix is not None and parts.path.startswith(prefix):
+        return Purpose.GOOGLE
+    return None
+
+
+def is_x_page(url: str) -> bool:
+    return classify_x(url) is Purpose.X

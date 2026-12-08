@@ -19,24 +19,29 @@ import os
 import shutil
 import stat
 import zipfile
-from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager, suppress
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
+from enum import StrEnum
 from pathlib import Path
 from typing import IO, Final, Protocol
 
 from pydantic import ValidationError
 
+from yamori.domain.models import Source
 from yamori.isolation.contract import IsolationError, Parser, TaskFailedError
 from yamori.storage.library_format import (
     MANIFEST_NAME,
     SUFFIX,
+    ExportedPost,
+    FileRef,
+    FileRole,
     LibraryManifest,
     referenced_files,
 )
 from yamori.storage.media_store import MediaStore, StagingArea
-from yamori.storage.repository import MergeCounts, Repository
+from yamori.storage.repository import LinkState, MergeCounts, Repository
 
 log = logging.getLogger(__name__)
 
@@ -57,47 +62,229 @@ class LibraryTransferError(Exception):
 # -- export ------------------------------------------------------------------------------------
 
 
+class DateField(StrEnum):
+    SAVED = "saved"
+    POSTED = "posted"
+
+
+@dataclass(frozen=True, slots=True)
+class ExportOptions:
+    favorites_only: bool = False
+    folder: str | None = None
+    """Only the posts in the folder of this name."""
+    sources: frozenset[Source] = frozenset(Source)
+    dated_by: DateField = DateField.SAVED
+    since: date | None = None
+    until: date | None = None
+    photos: bool = True
+    """Photos and GIFs (as animated pictures, or MP4 where they couldn't be converted)."""
+    videos: bool = True
+    """Videos, and the still frames shown before they play."""
+    queue: bool = True
+    """Links not downloaded yet, and the posts deleted from the library (so they stay gone)."""
+    boards: bool = True
+    part_bytes: int | None = None
+    """Split into files of about this size; None writes one file."""
+
+    def keeps_post(self, item: ExportedPost, folder_posts: frozenset[str]) -> bool:
+        post = item.archived.post
+        if self.favorites_only and not item.favorite:
+            return False
+        if self.folder is not None and item.archived.id not in folder_posts:
+            return False
+        if post.source not in self.sources:
+            return False
+        moment = item.archived.archived_at if self.dated_by is DateField.SAVED else post.created_at
+        day = moment.astimezone().date()
+        if self.since is not None and day < self.since:
+            return False
+        return self.until is None or day <= self.until
+
+    def keeps_file(self, ref: FileRef) -> bool:
+        if ref.role is FileRole.PROFILE:
+            return True
+        if ref.role in {FileRole.VIDEO, FileRole.POSTER}:
+            return self.videos
+        return self.photos  # photos and GIFs
+
+
+@dataclass(frozen=True, slots=True)
+class LibraryCatalog:
+    """The library's portable form plus the size of every file, measured once."""
+
+    manifest: LibraryManifest
+    sizes: dict[tuple[str, str], int]  # (post key, file name) -> bytes; missing files left out
+
+    def folder_posts(self, name: str | None) -> frozenset[str]:
+        if name is None:
+            return frozenset()
+        folded = name.casefold()
+        return frozenset(
+            key for f in self.manifest.folders if f.name.casefold() == folded for key in f.posts
+        )
+
+
+def catalog_library(repository: Repository, store: MediaStore) -> LibraryCatalog:
+    manifest = repository.snapshot()
+    sizes: dict[tuple[str, str], int] = {}
+    for item in manifest.posts:
+        key = item.archived.id
+        for ref in referenced_files(item.archived.post):
+            path = store.file(key, ref.name)
+            if path is not None:
+                with suppress(OSError):
+                    sizes[(key, ref.name)] = path.stat().st_size
+    return LibraryCatalog(manifest, sizes)
+
+
+@dataclass(frozen=True, slots=True)
+class ExportPlan:
+    catalog: LibraryCatalog
+    options: ExportOptions
+    parts: tuple[tuple[ExportedPost, ...], ...]
+    size: int
+    """Bytes of media, roughly the size of the export."""
+
+    @property
+    def posts(self) -> int:
+        return sum(len(part) for part in self.parts)
+
+    @property
+    def empty(self) -> bool:
+        options, manifest = self.options, self.catalog.manifest
+        return (
+            not self.posts
+            and not (options.queue and manifest.links)
+            and not (options.boards and manifest.boards)
+        )
+
+
+def plan_export(catalog: LibraryCatalog, options: ExportOptions) -> ExportPlan:
+    """Which posts go into which file, and about how big the export gets."""
+    members = catalog.folder_posts(options.folder)
+    chosen = [p for p in catalog.manifest.posts if options.keeps_post(p, members)]
+    parts: list[list[ExportedPost]] = [[]]
+    part_size = total = 0
+    for item in chosen:
+        size = _post_size(catalog, item, options)
+        if options.part_bytes and parts[-1] and part_size + size > options.part_bytes:
+            parts.append([])
+            part_size = 0
+        parts[-1].append(item)
+        part_size += size
+        total += size
+    return ExportPlan(catalog, options, tuple(tuple(p) for p in parts), total)
+
+
+def _post_size(catalog: LibraryCatalog, item: ExportedPost, options: ExportOptions) -> int:
+    key = item.archived.id
+    return sum(
+        catalog.sizes.get((key, ref.name), 0)
+        for ref in referenced_files(item.archived.post)
+        if options.keeps_file(ref)
+    )
+
+
 @dataclass(frozen=True, slots=True)
 class ExportSummary:
-    path: Path
+    paths: tuple[Path, ...]
     posts: int
     files: int
     size: int
 
 
 def export_library(
-    repository: Repository,
+    plan: ExportPlan,
     store: MediaStore,
     destination: Path,
     *,
     progress: Progress = lambda _done, _total: None,
 ) -> ExportSummary:
-    """Write the whole library to `destination`, a `.yamori` file. Replaces it atomically."""
+    """Write `plan` to `destination`, or to numbered files next to it if it is split.
+
+    Every file is a complete export of its own posts and imports on its own. Files are
+    written under a temporary name and renamed once all of them are done.
+    """
     if destination.suffix != SUFFIX:
         destination = destination.with_name(destination.name + SUFFIX)
-    manifest = repository.snapshot()
-    partial = destination.with_name(f".{destination.name}.part")
-    files = 0
+    count = len(plan.parts)
+    targets = [
+        destination
+        if count == 1
+        else destination.with_name(f"{destination.stem}-{index}-of-{count}{SUFFIX}")
+        for index in range(1, count + 1)
+    ]
+    partials = [target.with_name(f".{target.name}.part") for target in targets]
+    exported = {item.archived.id for part in plan.parts for item in part}
+    total, done, files = plan.posts, 0, 0
     try:
-        with zipfile.ZipFile(partial, "w", allowZip64=True) as archive:
-            archive.writestr(
-                MANIFEST_NAME, manifest.model_dump_json(indent=1), zipfile.ZIP_DEFLATED
-            )
-            total = len(manifest.posts)
-            for done, item in enumerate(manifest.posts, start=1):
-                key = item.archived.id
-                for name, _ in dict(referenced_files(item.archived.post)).items():
-                    path = store.file(key, name)
-                    if path is not None:
-                        archive.write(path, f"posts/{key}/{name}", zipfile.ZIP_STORED)
-                        files += 1
-                progress(done, total)
-        partial.chmod(0o600)
-        partial.replace(destination)
+        for index, (part, partial) in enumerate(zip(plan.parts, partials, strict=True)):
+            manifest = _part_manifest(plan, part, exported, first=index == 0)
+            with zipfile.ZipFile(partial, "w", allowZip64=True) as archive:
+                archive.writestr(
+                    MANIFEST_NAME, manifest.model_dump_json(indent=1), zipfile.ZIP_DEFLATED
+                )
+                for item in part:
+                    key = item.archived.id
+                    for ref in referenced_files(item.archived.post):
+                        path = store.file(key, ref.name) if plan.options.keeps_file(ref) else None
+                        if path is not None:
+                            archive.write(path, f"posts/{key}/{ref.name}", zipfile.ZIP_STORED)
+                            files += 1
+                    done += 1
+                    progress(done, total)
+            partial.chmod(0o600)
+        for partial, target in zip(partials, targets, strict=True):
+            partial.replace(target)
     except BaseException:
-        partial.unlink(missing_ok=True)
+        for partial in partials:
+            partial.unlink(missing_ok=True)
         raise
-    return ExportSummary(destination, len(manifest.posts), files, destination.stat().st_size)
+    size = sum(target.stat().st_size for target in targets)
+    return ExportSummary(tuple(targets), total, files, size)
+
+
+def _part_manifest(
+    plan: ExportPlan, part: Sequence[ExportedPost], exported: set[str], *, first: bool
+) -> LibraryManifest:
+    """The index of one file: its posts, their links and folders; the rest goes in the first.
+
+    Links of posts that are in no file are left out, or importing would mark those posts
+    for download. Board pins skip the posts the options left out, so a board sync after
+    importing finds those as new pins and fetches them.
+    """
+    manifest, options = plan.catalog.manifest, plan.options
+    left_out = {item.archived.id for item in manifest.posts} - exported
+    keys = {item.archived.id for item in part}
+    links = [link for link in manifest.links if link.post_id in keys]
+    if first and options.queue:
+        links += [
+            link
+            for link in manifest.links
+            if link.post_id not in exported and link.state is not LinkState.ARCHIVED
+        ]
+    folders = [
+        folder.model_copy(update={"posts": tuple(k for k in folder.posts if k in keys)})
+        for folder in manifest.folders
+        if (first and options.folder is None) or any(k in keys for k in folder.posts)
+    ]
+    boards = (
+        [
+            board.model_copy(
+                update={"pins": tuple(pin for pin in board.pins if pin.post_id not in left_out)}
+            )
+            for board in manifest.boards
+        ]
+        if first and options.boards
+        else []
+    )
+    return LibraryManifest(
+        exported_at=manifest.exported_at,
+        posts=tuple(part),
+        links=tuple(links),
+        folders=tuple(folders),
+        boards=tuple(boards),
+    )
 
 
 # -- sources -----------------------------------------------------------------------------------
@@ -293,7 +480,7 @@ def import_library(
     needed = sum(
         source.size(item.archived.id, name)
         for item in wanted
-        for name, _ in dict(referenced_files(item.archived.post)).items()
+        for name, _, _ in referenced_files(item.archived.post)
     )
     free = shutil.disk_usage(store.root).free
     if needed + _DISK_RESERVE > free:
@@ -314,7 +501,7 @@ def import_library(
         if not set(key) <= _KEY_CHARS:
             continue  # checked by the model already; paths are built from it below
         with store.staging(key, max_file_bytes) as area:
-            for name, allowed in dict(referenced_files(item.archived.post)).items():
+            for name, allowed, _ in referenced_files(item.archived.post):
                 copied = _copy_in(source, area, key, name, allowed, max_file_bytes)
                 summary.files += copied
                 summary.missing_files += not copied

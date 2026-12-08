@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import zipfile
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +12,16 @@ import pytest
 
 from tests.conftest import InProcessParser
 from yamori.domain.links import PostLink
-from yamori.domain.models import ArchivedPost, Author, MediaItem, MediaKind, Post
+from yamori.domain.models import ArchivedPost, Author, MediaItem, MediaKind, Post, Source
 from yamori.services.library_transfer import (
+    DateField,
+    ExportOptions,
     LibraryTransferError,
+    catalog_library,
     export_library,
     import_library,
     open_source,
+    plan_export,
     plan_import,
 )
 from yamori.storage.library_format import MANIFEST_NAME
@@ -93,8 +97,9 @@ def theirs(tmp_path: Path) -> Any:
     library.close()
 
 
-def _export(library: Library, tmp_path: Path) -> Path:
-    return export_library(library.repository, library.store, tmp_path / "out.yamori").path
+def _export(library: Library, tmp_path: Path, **options: Any) -> Path:
+    plan = plan_export(catalog_library(library.repository, library.store), ExportOptions(**options))
+    return export_library(plan, library.store, tmp_path / "out.yamori").paths[0]
 
 
 def _import(target: Library, path: Path, **options: Any) -> Any:
@@ -273,3 +278,69 @@ def test_not_a_zip(tmp_path: Path) -> None:
     path.write_bytes(b"hello")
     with pytest.raises(LibraryTransferError):
         open_source(path)
+
+
+# -- export options --------------------------------------------------------------------------
+
+
+def _names(path: Path) -> set[str]:
+    with zipfile.ZipFile(path) as archive:
+        return set(archive.namelist())
+
+
+def _manifest(path: Path) -> dict[str, Any]:
+    with zipfile.ZipFile(path) as archive:
+        data: dict[str, Any] = json.loads(archive.read(MANIFEST_NAME))
+    return data
+
+
+def test_favorites_without_videos(theirs: Library, tmp_path: Path) -> None:
+    path = _export(theirs, tmp_path, favorites_only=True, videos=False, queue=False)
+    assert _names(path) == {MANIFEST_NAME, "posts/200/avatar.jpg", "posts/200/media_01.jpg"}
+    manifest = _manifest(path)
+    assert [p["archived"]["post"]["id"] for p in manifest["posts"]] == ["200"]
+    assert [link["post_id"] for link in manifest["links"]] == ["200"]
+
+
+def test_videos_left_out_but_post_kept(theirs: Library, mine: Library, tmp_path: Path) -> None:
+    summary = _import(mine, _export(theirs, tmp_path, videos=False))
+    assert summary.added == 2 and summary.missing_files == 1
+    assert mine.store.file("100", "media_02.mp4") is None
+
+
+def test_folder_and_date_filters(theirs: Library, tmp_path: Path) -> None:
+    catalog = catalog_library(theirs.repository, theirs.store)
+    assert plan_export(catalog, ExportOptions(folder="cats")).posts == 2
+    assert plan_export(catalog, ExportOptions(folder="Dogs")).posts == 0
+    november = ExportOptions(
+        dated_by=DateField.POSTED, since=date(2026, 11, 1), until=date(2026, 11, 1)
+    )
+    assert plan_export(catalog, november).posts == 2
+    assert plan_export(catalog, ExportOptions(since=date(2030, 1, 1))).posts == 0
+    assert plan_export(catalog, ExportOptions(sources=frozenset({Source.PINTEREST}))).posts == 0
+
+
+def test_split_parts_import_one_by_one(theirs: Library, mine: Library, tmp_path: Path) -> None:
+    catalog = catalog_library(theirs.repository, theirs.store)
+    plan = plan_export(catalog, ExportOptions(part_bytes=150))
+    summary = export_library(plan, theirs.store, tmp_path / "split.yamori")
+    assert [p.name for p in summary.paths] == ["split-1-of-2.yamori", "split-2-of-2.yamori"]
+    first, second = (_manifest(p) for p in summary.paths)
+    assert first["boards"] and not second["boards"]
+    assert {link["post_id"] for link in second["links"]} == {"200"}
+
+    _import(mine, summary.paths[0])
+    # The second part's post is not in the library yet, and nothing marked it for download.
+    assert mine.repository.post_keys() == {"100"}
+    assert "200" not in mine.repository.states(["200"])
+    _import(mine, summary.paths[1])
+    assert mine.repository.post_keys() == {"100", "200"}
+    entries = {e.id: e for e in mine.repository.entries()}
+    assert entries["200"].favorite and entries["200"].folders
+
+
+def test_nothing_to_export(theirs: Library) -> None:
+    catalog = catalog_library(theirs.repository, theirs.store)
+    plan = plan_export(catalog, ExportOptions(favorites_only=True, folder="Nope", queue=False,
+                                              boards=False))  # fmt: skip
+    assert plan.posts == 0 and plan.empty

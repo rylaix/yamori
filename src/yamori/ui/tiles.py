@@ -10,6 +10,7 @@ selection draws a lilac ring.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Final
 
@@ -70,6 +71,7 @@ class PostTileDelegate(QStyledItemDelegate):
         self._images = images
         self._motion = motion
         self._waiting: set[str] = set()  # tiles showing a placeholder until decoded
+        self._glides: dict[str, tuple[float, float, float]] = {}
         self._name_font = QFont()
         self._name_font.setWeight(QFont.Weight.DemiBold)
         self._name_font.setPointSizeF(9.8)
@@ -86,6 +88,22 @@ class PostTileDelegate(QStyledItemDelegate):
         self._quote_font.setFamilies(list(DISPLAY_FAMILIES))
         self._quote_font.setPointSizeF(12.5)
         self._quote_font.setWeight(QFont.Weight.Medium)
+
+    def glide(
+        self, moves: dict[str, tuple[float, float, float]], fresh: Sequence[str], ms: int
+    ) -> None:
+        """Draw tiles where they were and slide them to their new places over `ms`.
+
+        `moves` maps a post to (dx, dy, scale) of its old place relative to the new one;
+        `fresh` tiles weren't on screen before and fade in instead.
+        """
+        if self._motion is None:
+            return
+        self._glides = moves
+        for key in moves:
+            self._motion.kick("glide", key, 1.0, 0.0, ms)
+        for key in fresh:
+            self._motion.spring("appear", key, 0.0, 1.0, delay=ms / 3000)
 
     def sizeHint(
         self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex
@@ -105,6 +123,30 @@ class PostTileDelegate(QStyledItemDelegate):
         entry: LibraryEntry | None = index.data(ENTRY_ROLE)
         if entry is None:
             return
+        key = entry.archived.post.key
+        glide = self._motion.value("glide", key, 0.0) if self._motion else 0.0
+        move = self._glides.get(key) if glide else None
+        if move is None:
+            self._draw(painter, option, entry, None, 1.0)
+            return
+        dx, dy, size = move
+        if abs(dy) * 2 < option.rect.height():  # same row: travel there
+            self._draw(
+                painter, option, entry, (dx * glide, dy * glide, 1.0 + (size - 1.0) * glide), 1.0
+            )
+        else:  # wrapped to another row: fade out there and in here, instead of cutting across
+            self._draw(painter, option, entry, move, glide)
+            self._draw(painter, option, entry, (0.0, 0.0, 1.0 - 0.06 * glide), 1.0 - glide)
+
+    def _draw(
+        self,
+        painter: QPainter,
+        option: QStyleOptionViewItem,
+        entry: LibraryEntry,
+        place: tuple[float, float, float] | None,
+        alpha: float,
+    ) -> None:
+        """Paint one tile, shifted by `place` (dx, dy, scale) and faded to `alpha`."""
         archived = entry.archived
         post = archived.post
         selected = bool(option.state & QStyle.StateFlag.State_Selected)
@@ -124,8 +166,16 @@ class PostTileDelegate(QStyledItemDelegate):
             | QPainter.RenderHint.SmoothPixmapTransform
             | QPainter.RenderHint.TextAntialiasing
         )
+        if alpha < 1.0:
+            painter.setOpacity(alpha)
+        if place is not None:  # the grid reflowed: drawn on the way from its old place
+            dx, dy, scale = place
+            center = tile.center()
+            painter.translate(center.x() + dx, center.y() + dy)
+            painter.scale(scale, scale)
+            painter.translate(-center)
         if appear != 1.0:  # a freshly archived post springs into place (may overshoot a hair)
-            painter.setOpacity(min(1.0, max(0.0, appear)))
+            painter.setOpacity(alpha * min(1.0, max(0.0, appear)))
             scale = 0.9 + 0.1 * appear
             center = tile.center()
             painter.translate(center)
@@ -212,8 +262,12 @@ class PostTileDelegate(QStyledItemDelegate):
         size = self.image_size(rect.width(), rect.height())
         pixmap = self._images.peek(path, size, ratio)
         if pixmap is None:
-            # Never decode while painting: ask a worker, show a placeholder, fade in later.
+            # Never decode while painting: ask a worker; meanwhile scale the thumbnail decoded
+            # for the old tile size if there is one (the grid just reflowed), else a placeholder
+            # that fades in later.
             self._images.request(path, size, ratio, urgent=True)
+            pixmap = self._images.stand_in(path, ratio)
+        if pixmap is None:
             self._waiting.add(key)
             painter.fillRect(rect, QColor(TOKENS.raised))
             return True

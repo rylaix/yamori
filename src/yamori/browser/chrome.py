@@ -263,17 +263,25 @@ class ChromeButton(QAbstractButton):
 class AddressPill(QWidget):
     """The address: the site in bold and the rest dimmed, editable on click.
 
-    A small label after it names why the window may load the site when that isn't plain
-    Pinterest (a sign-in page), or warns when it may not.
+    A small label after it names why the window may load the site when that isn't the
+    window's own site (a sign-in page), or warns when it may not.
     """
 
     navigate = Signal(str)
 
-    def __init__(self, editable: bool) -> None:
+    def __init__(
+        self,
+        editable: bool,
+        rules: Callable[[str], Purpose | None] = classify,
+        own: frozenset[Purpose] = frozenset({Purpose.PINTEREST}),
+    ) -> None:
         super().__init__()
         self._editable = editable
+        self._rules = rules
+        self._own = own
         self._hover = _Hover(self)
-        self._purpose: Purpose | None = Purpose.PINTEREST
+        self._purpose: Purpose | None = None
+        self._blocked = False
         self.setFixedHeight(_HEIGHT)
         self.setCursor(Qt.CursorShape.IBeamCursor if editable else Qt.CursorShape.ArrowCursor)
         row = QHBoxLayout(self)
@@ -306,7 +314,8 @@ class AddressPill(QWidget):
 
     def show_url(self, url: QUrl) -> None:
         text = url.toString()
-        self._purpose = classify(text)
+        self._purpose = self._rules(text)
+        self._blocked = self._purpose is None
         host = url.host()
         rest = text.split(host, 1)[1] if host and host in text else ""
         if rest == "/":
@@ -327,7 +336,7 @@ class AddressPill(QWidget):
                 " font-weight: 600;"
             )
         else:
-            self._why.setText("" if self._purpose is Purpose.PINTEREST else str(self._purpose))
+            self._why.setText("" if self._purpose in self._own else str(self._purpose))
             self._why.setStyleSheet(
                 f"background: transparent; color: {TOKENS.muted}; font-size: 12px;"
                 " font-weight: 600;"
@@ -397,7 +406,7 @@ class AddressPill(QWidget):
         if editing:
             painter.setPen(QPen(_color(t.accent, 0.85), 1.5))
             painter.drawPath(path.translated(0, 0))
-        safe = self._purpose is not None
+        safe = not self._blocked
         icon = icons.pixmap("shield" if safe else "ban", t.success if safe else t.danger, 15)
         painter.drawPixmap(QRectF(14, (rect.height() - 15) / 2, 15, 15), icon, QRectF(icon.rect()))
 
